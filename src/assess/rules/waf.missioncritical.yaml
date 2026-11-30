@@ -317,7 +317,7 @@ rules:
     title: "WAF-MC-HM-04. Diagnostic settings cover at least 80% of each resource type"
     severity: high
     query: "$.opsPosture.diagnosticCoverage[?(@.coveragePct < 80)]"
-    assert: { type: countEquals, value: 0, gate: "$.opsPosture.diagnosticCoverageMeasured" }
+    assert: { type: countEquals, value: 0, gate: "$.opsPosture.diagnosticCoverageMeasured", completeGate: "$.opsPosture.diagnosticCoverageComplete" }
     remediation: "WAF-MC-HM-04. The resource types listed have diagnostic settings on fewer than 80% of their resources. Send diagnostic logs and metrics to the workspace and enforce the settings with Azure Policy."
     manual: false
   - id: WAF-MC-HM-05
@@ -450,7 +450,7 @@ rules:
     title: "WAF-MC-SE-01. Microsoft Defender for Servers is enabled"
     severity: high
     query: "$.security.defenderPlans[?(@.name == 'VirtualMachines' && @.properties.pricingTier != 'Standard')]"
-    assert: { type: countEquals, value: 0, gate: "$.compute.virtualMachines[*]" }
+    assert: { type: countEquals, value: 0, gate: "$.compute.virtualMachines[*]", completeGate: "$.security.defenderPlansComplete" }
     remediation: "WAF-MC-SE-01. Defender for Servers is not on the Standard tier in the subscriptions listed. Enable Defender for Cloud plans for every service that supports it. (Checked per subscription, not per workload.)"
     manual: false
   - id: WAF-MC-SE-02

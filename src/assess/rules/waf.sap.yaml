@@ -161,7 +161,7 @@ rules:
     title: "WAF-SAP-SE-07. Microsoft Defender for Servers is enabled"
     severity: high
     query: "$.security.defenderPlans[?(@.name == 'VirtualMachines' && @.properties.pricingTier != 'Standard')]"
-    assert: { type: countEquals, value: 0, gate: "$.discovery.Resources[?(@.Type =~ /^microsoft.workloads.sapvirtualinstances.(central|database|application)instances$/i)].Properties.vmDetails[*]" }
+    assert: { type: countEquals, value: 0, gate: "$.discovery.Resources[?(@.Type =~ /^microsoft.workloads.sapvirtualinstances.(central|database|application)instances$/i)].Properties.vmDetails[*]", completeGate: "$.security.defenderPlansComplete" }
     remediation: "WAF-SAP-SE-07. Defender for Servers is not on the Standard tier in the subscriptions listed. Enable it for subscriptions that host SAP virtual machines. (Checked per subscription, not per SAP system.)"
     manual: false
   - id: WAF-SAP-SE-08

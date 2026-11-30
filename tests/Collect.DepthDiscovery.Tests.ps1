@@ -250,7 +250,7 @@ Describe 'Invoke-Collect -- the depth datasets in collect.json' {
         It 'declares the same domains.afd keys as the inventory path, empty and unmeasured' {
             $script:Typed.domains.afd.PSObject.Properties.Name | Should -Be $script:Collect.domains.afd.PSObject.Properties.Name
             foreach ($property in $script:Typed.domains.afd.PSObject.Properties) {
-                if ($property.Name -like '*Measured') { $property.Value | Should -BeFalse -Because $property.Name } else { @($property.Value).Count | Should -Be 0 -Because $property.Name }
+                if ($property.Name -like '*Measured' -or $property.Name -like '*Complete') { $property.Value | Should -BeFalse -Because $property.Name } elseif ($property.Name -like '*Reason') { [string]$property.Value | Should -Not -BeNullOrEmpty -Because $property.Name } else { @($property.Value).Count | Should -Be 0 -Because $property.Name }
             }
             $script:Typed.domains.databases.sqlFirewallRulesMeasured | Should -BeFalse
             $script:Typed.domains.hybrid.azureLocalSecuritySettingsMeasured | Should -BeFalse

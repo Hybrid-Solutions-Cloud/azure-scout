@@ -160,7 +160,7 @@ rules:
     title: "APPMOD-INF-08. Monitoring tools track the performance, availability and security of infrastructure, and no resource type is left without diagnostics"
     severity: medium
     query: "$.opsPosture.diagnosticCoverage[?(@.coveragePct == 0)]"
-    assert: { type: countEquals, value: 0, gate: "$.opsPosture.diagnosticCoverageMeasured" }
+    assert: { type: countEquals, value: 0, gate: "$.opsPosture.diagnosticCoverageMeasured", completeGate: "$.opsPosture.diagnosticCoverageComplete" }
     remediation: "APPMOD-INF-08. Turn on diagnostic settings for the resource types listed, which have no resource sending diagnostics. Needs the diagnostic coverage measurement; without it this is Not assessed."
     manual: false
 

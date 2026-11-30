@@ -66,6 +66,11 @@ $ErrorActionPreference = 'Stop'
     `PolicyAssignments`, `PolicyDefinitions`, `PolicySetDefinitions`. Any field whose REST call
     failed is `$null` for that subscription -- callers MUST NOT assume any field is populated.
 
+    Issue #104: a `$null` field cannot tell "the call failed" from "this subscription has none" (a 404 on
+    the Advisor score is the second). `FieldStatus` says which: one property per field that was ASKED,
+    `Answered` (a document, an empty list or an accepted 404) or `Failed`. A field that was not asked
+    (a `-DefinitionsOnly` sweep skips five of them) has no property at all.
+
 .NOTES
     Tracks ADO AB#5639 (Task AB#5645, Epic AB#5638).
 
@@ -131,6 +136,10 @@ function Get-ScoutApiResources {
     # Long enough for the built-in policy catalog pages; short enough that a stalled connection
     # is retried instead of waiting for the remote host to drop it.
     $requestTimeoutSeconds = 120
+
+    # How the LAST Invoke-ScoutApiCall ended. A hashtable so the nested function can set it (a plain
+    # variable assigned in a nested function would be a new local); read straight after each call.
+    $apiCallOutcome = @{ Status = 'Answered' }
 
     function Get-ScoutApiStatusCode {
         param([Parameter(Mandatory)] [System.Management.Automation.ErrorRecord] $ErrorRecord)
@@ -213,6 +222,7 @@ function Get-ScoutApiResources {
             [string] $SubscriptionName,
             [switch] $NotFoundIsEmpty
         )
+        $apiCallOutcome.Status = 'Answered'
         try {
             $values = [System.Collections.Generic.List[object]]::new()
             $currentUri = $Uri
@@ -263,7 +273,7 @@ function Get-ScoutApiResources {
                     }
                 }
 
-                if ($null -eq $response) { return $null }
+                if ($null -eq $response) { $apiCallOutcome.Status = 'Failed'; return $null }
                 # An ARM envelope always carries `value`, but a provider that is not registered can
                 # answer with a bare object. v1 read `.value` with StrictMode off, so an absent
                 # property was $null rather than a crash; keep that.
@@ -295,6 +305,7 @@ function Get-ScoutApiResources {
         }
         catch {
             Write-Verbose "Get-ScoutApiResources: '$FieldName' failed for subscription '$SubscriptionName' -- leaving it `$null and continuing: $($_.Exception.Message)"
+            $apiCallOutcome.Status = 'Failed'
             return $null
         }
     }
@@ -345,6 +356,7 @@ function Get-ScoutApiResources {
             Write-Host $subName -ForegroundColor Cyan
         }
 
+        $fieldStatus                = [ordered]@{}
         $resourceHealth             = $null
         $managedIdentities          = $null
         $advisorScore               = $null
@@ -353,27 +365,33 @@ function Get-ScoutApiResources {
         if (-not $DefinitionsOnly) {
             $resourceHealth = Invoke-ScoutApiCall -FieldName 'ResourceHealth' -SubscriptionName $subName `
                 -Uri "$base/Microsoft.ResourceHealth/events?api-version=2022-10-01&queryStartTime=$resourceHealthSince"
+            $fieldStatus['ResourceHealth'] = $apiCallOutcome.Status
 
             if (-not $SkipManagedIdentities) {
                 $managedIdentities = Invoke-ScoutApiCall -FieldName 'ManagedIdentities' -SubscriptionName $subName `
                     -Uri "$base/Microsoft.ManagedIdentity/userAssignedIdentities?api-version=2023-01-31"
+                $fieldStatus['ManagedIdentities'] = $apiCallOutcome.Status
             }
 
             $advisorScore = Invoke-ScoutApiCall -FieldName 'AdvisorScore' -SubscriptionName $subName `
                 -Uri "$base/Microsoft.Advisor/advisorScore?api-version=2023-01-01" -NotFoundIsEmpty
+            $fieldStatus['AdvisorScore'] = $apiCallOutcome.Status
 
             $reservationRecommendations = Invoke-ScoutApiCall -FieldName 'ReservationRecommendations' -SubscriptionName $subName `
                 -Uri "$base/Microsoft.Consumption/reservationRecommendations?api-version=2023-05-01"
+            $fieldStatus['ReservationRecommendations'] = $apiCallOutcome.Status
 
             # AB#6801: Microsoft.Edge/sites -- see the function synopsis for why this is a
             # per-subscription list rather than a per-parent ARM child sweep. Reader's `*/read`
             # wildcard covers `Microsoft.Edge/sites/read`; no new permission is required.
             $arcSites = Invoke-ScoutApiCall -FieldName 'ArcSites' -SubscriptionName $subName `
                 -Uri "$base/Microsoft.Edge/sites?api-version=2024-02-01-preview"
+            $fieldStatus['ArcSites'] = $apiCallOutcome.Status
         }
         elseif ($IncludeAdvisorScore) {
             $advisorScore = Invoke-ScoutApiCall -FieldName 'AdvisorScore' -SubscriptionName $subName `
                 -Uri "$base/Microsoft.Advisor/advisorScore?api-version=2023-01-01" -NotFoundIsEmpty
+            $fieldStatus['AdvisorScore'] = $apiCallOutcome.Status
         }
 
         $policyAssignments   = $null
@@ -385,6 +403,7 @@ function Get-ScoutApiResources {
             if (-not $DefinitionsOnly) {
                 $policyAssignments = Invoke-ScoutApiCall -Method 'POST' -FieldName 'PolicyAssignments' -SubscriptionName $subName `
                     -Uri "$base/Microsoft.PolicyInsights/policyStates/latest/summarize?api-version=2019-10-01"
+                $fieldStatus['PolicyAssignments'] = $apiCallOutcome.Status
             }
             # Microsoft's built-in policy catalog is identical in every subscription of a tenant.
             # The unfiltered list returns that whole catalog (about 3,700 definitions and 190
@@ -407,6 +426,7 @@ function Get-ScoutApiResources {
                 $policySetDefinitions = Invoke-ScoutApiCall -FieldName 'PolicySetDefinitions' -SubscriptionName $subName -Uri $setUri
                 if ($null -ne $policySetDefinitions) { $builtInPolicySetCatalogRead = $true }
             }
+            $fieldStatus['PolicySetDefinitions'] = $apiCallOutcome.Status
 
             if ($builtInPolicyCatalogRead) {
                 $policyDefinitions = Invoke-ScoutApiCall -FieldName 'PolicyDefinitions' -SubscriptionName $subName -Uri ($definitionUri + $customPolicyFilter)
@@ -419,6 +439,7 @@ function Get-ScoutApiResources {
                 $policyDefinitions = Invoke-ScoutApiCall -FieldName 'PolicyDefinitions' -SubscriptionName $subName -Uri $definitionUri
                 if ($null -ne $policyDefinitions) { $builtInPolicyCatalogRead = $true }
             }
+            $fieldStatus['PolicyDefinitions'] = $apiCallOutcome.Status
         }
 
         [pscustomobject]@{
@@ -431,6 +452,7 @@ function Get-ScoutApiResources {
             PolicyAssignments           = $policyAssignments
             PolicyDefinitions           = $policyDefinitions
             PolicySetDefinitions        = $policySetDefinitions
+            FieldStatus                 = [pscustomobject]$fieldStatus
         }
     }
 

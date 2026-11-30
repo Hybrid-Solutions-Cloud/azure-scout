@@ -174,7 +174,7 @@ See [Report tiers](../assessment/configuration.md#report-tiers) and
 | `raw-inventory.json` | JSON | **Everything collected**, before any manifest decided what to display (see below) |
 | `ReportCache/Discovery.json` | JSON | One record per discovered resource, with its category, ARG/provider configuration, exposure evidence, generic ARM relationships, and detail status. Secret-valued fields are retained as present but their values are replaced with `[REDACTED]`. |
 | `collector-rowcounts.json` | JSON | What each collector produced, and why it produced nothing (see below) |
-| `collection-health.json` | JSON | Upstream dataset availability: Complete, Partial, Not assessed, or Unavailable |
+| `collection-health.json` | JSON | Upstream dataset availability: Complete, Partial, Not assessed, or Unavailable. A dataset read for only some of its scopes is `Partial` and carries `ScopesAsked`, `ScopesAnswered` and `ScopesFailed` (governance rows are written here; the rows of every other dataset are in `collect.json` under `_meta.collectionHealth` and in the React report); checks that need it read Not assessed (see [Partly read data](../assessment/assessment.md#partly-read-data-a-check-is-never-scored-on-it)) |
 
 ## Evidence artifacts
 

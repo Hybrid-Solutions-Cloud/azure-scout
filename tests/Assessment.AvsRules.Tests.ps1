@@ -67,6 +67,9 @@ BeforeAll {
         [pscustomobject]@{ Source = 'Azure Resource Manager'; Dataset = $Dataset; ParentName = $Cloud.name; ParentId = $Cloud.id; Operation = 'GET'; Uri = 'x'; Status = $Status; Count = 1 }
     }
 
+    # Issue #104: diagnostic-coverage rows and flags a fixture does not set describe a complete read.
+    . (Join-Path $PSScriptRoot 'helpers/Add-ScoutTestCompleteFlag.ps1')
+
     function New-AvsCollect {
         param(
             [object[]]$Clouds, [object[]]$Children = @(), [object[]]$Operations = @(),
@@ -79,8 +82,11 @@ BeforeAll {
             $key = "avs$($name.Substring(0, 1).ToUpperInvariant())$($name.Substring(1))"
             $avs[$name] = @($shaped[$key])
             $avs["${name}Measured"] = [bool]$shaped["${key}Measured"]
+            # the shaper's own verdict: Complete only when every parent's read answered
+            $avs["${name}Complete"] = [bool]$shaped["${key}Complete"]
+            $avs["${name}Reason"] = $shaped["${key}Reason"]
         }
-        [pscustomobject]@{
+        Add-ScoutTestCompleteFlag -Collect ([pscustomobject]@{
             subscriptions = @(); tags = @()
             networking = [pscustomobject]@{ azureFirewalls = @(); privateEndpoints = @(); nsgPublicInbound = @() }
             compute = [pscustomobject]@{ virtualMachines = @(); privateClouds = @($shaped['privateClouds']) }
@@ -92,7 +98,7 @@ BeforeAll {
                 management = [pscustomobject]@{ policyComplianceStates = @() }
                 avs = [pscustomobject]$avs
             }
-        }
+        })
     }
 
     function Get-Finding {
@@ -331,7 +337,22 @@ Describe 'AVS-E2 -- the Site Recovery Manager add-on is provisioned' {
         $collect = New-AvsCollect -Clouds @($answered, $failed) -Children $children -Operations $operations
         $collect.domains.avs.addonsMeasured | Should -BeTrue
         @($collect.domains.avs.addons).Count | Should -Be 1
-        (Get-Finding $collect 'AVS-E2').Status | Should -Be 'Pass'
+        # Issue #104: the failed cloud is not flagged -- and the check is not a Pass either, because one cloud's add-on list
+        # was never read. It says so, with the counts.
+        $collect.domains.avs.addonsComplete | Should -BeFalse
+        $finding = Get-Finding $collect 'AVS-E2'
+        $finding.Status | Should -Be 'NotAssessed'
+        $finding.EvidenceCount | Should -Be 0
+        $finding.NotAssessedReason | Should -Match 'AvsAddons was read for 1 of 2 parent'
+    }
+
+    It 'still flags the cloud that answered without an SRM add-on when another cloud''s list failed' {
+        $answered = New-Cloud -Name 'answered'
+        $failed = New-Cloud -Name 'failed'
+        $children = @(New-ChildRow -Cloud $answered -Dataset 'AvsAddons' -Name 'hcx' -Properties @{ addonType = 'HCX'; provisioningState = 'Succeeded' })
+        $operations = @((New-Operation -Cloud $answered -Dataset 'AvsAddons'), (New-Operation -Cloud $failed -Dataset 'AvsAddons' -Status 'Failed'))
+        $collect = New-AvsCollect -Clouds @($answered, $failed) -Children $children -Operations $operations
+        (Get-Finding $collect 'AVS-E2').Status | Should -Be 'Fail' -Because 'a missing add-on that WAS found is a fact whatever else could not be read'
     }
 }
 

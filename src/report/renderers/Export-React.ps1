@@ -1035,6 +1035,11 @@ function Export-React {
                 # that area object already carries, not a re-guessed default).
                 weight        = $findingWeight
                 evidenceCount = (Get-ReactSafeProp $f @('EvidenceCount'))
+                # Issue #104: why a check reads Not assessed, in the collector's words (counts and dataset
+                # names only), and whether the data was partly read ('Partial'), could not be collected
+                # ('NotCollected') or simply has nothing to apply to ('NoData').
+                notAssessedReason = (Get-ReactSafeProp $f @('NotAssessedReason'))
+                notAssessedCause  = (Get-ReactSafeProp $f @('NotAssessedCause'))
                 evidenceTruncated = [bool](Get-ReactSafeProp $f @('EvidenceTruncated'))
                 evidence      = $evidenceOut
                 # Questionnaire answers: the rule id the answer file keys on (id above is

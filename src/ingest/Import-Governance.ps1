@@ -58,6 +58,15 @@ $ErrorActionPreference = 'Stop'
     (-Source TypedQueries) it makes the same per-subscription reads itself, so both
     collect.json paths carry the same keys. `pimEligibilityAvailable` is true only when the
     read answered for EVERY subscription -- see Get-ScoutRbacScheduleDataset.
+
+    Issue #104: the same is now true of the four datasets above. `policyAssignmentsAvailable`,
+    `roleAssignmentsAvailable`, `budgetsAvailable` and `resourceLocksAvailable` are true only when
+    EVERY read of the dataset answered (an empty answer counts), and each has a `...Reason` that
+    counts what did not. They used to mean "some rows came back", so a budget read denied for one
+    subscription of 42 left the flag true and the rules scored 41 subscriptions' budgets as the
+    estate's. When the collect pass read the datasets (`governance.governanceRead`) its rows, flags
+    and reasons are reused as they are; otherwise this function reads them and decides the same way
+    (Get-ScoutGovernanceReadSummary).
 #>
 function Import-Governance {
     [CmdletBinding()]
@@ -70,6 +79,9 @@ function Import-Governance {
     }
     if (-not (Get-Command Get-ScoutRbacScheduleDataset -ErrorAction SilentlyContinue)) {
         . (Join-Path $PSScriptRoot '../collect/Get-ScoutRbacScheduleDataset.ps1')
+    }
+    if (-not (Get-Command Get-ScoutGovernanceReadSummary -ErrorAction SilentlyContinue)) {
+        . (Join-Path $PSScriptRoot '../collect/Get-ScoutGovernanceReadSummary.ps1')
     }
 
     # ---- ARG helper: paged, scoped to the management group when one is supplied ----
@@ -122,8 +134,13 @@ resourcecontainers
           parent = tostring(properties.details.parent.name)
 '@
     $mgs = @()
+    # Issue #104: the hierarchy is only COMPLETE when the tenant-level read answered. The default-scope retry below is a
+    # floor, not an answer: it cannot see management groups at all (0 rows against 18 for the same identity), so a tenant
+    # whose tenant-level read was refused must read "management groups not assessed", never "no management groups".
+    $mgFailed = 1
     try {
         $mgs = Invoke-GovArg $mgQuery -UseTenantScope
+        $mgFailed = 0
     }
     catch {
         # Tenant scope needs a tenant-level read the caller may not hold (Reader at root MG). The
@@ -133,6 +150,8 @@ resourcecontainers
         try { $mgs = Invoke-GovArg $mgQuery }
         catch { Write-Warning "Import-Governance: management-group query failed: $($_.Exception.Message)" }
     }
+    $mgSummary = Get-ScoutGovernanceReadSummary -Label 'Management groups' -Unit 'query scope(s)' -Asked 1 -Failed $mgFailed
+    if ($mgSummary.Reason) { Write-Warning "Import-Governance: $($mgSummary.Reason)" }
 
     # ---- what the collect pass already handed over (AB#6779) ----------------------------------
     # Four of the six datasets below are now collected by Get-ScoutRawInventory, because the four
@@ -156,47 +175,90 @@ resourcecontainers
         return , @($Collect.governance.$Name | Where-Object { $_ })
     }
 
+    # ---- issue #104: did EVERY read answer? ---------------------------------------------------------------
+    # Each dataset below carries `<name>Available` and `<name>Reason`. Available is $true only when every read of
+    # the dataset answered (an empty answer counts), NOT when "some rows came back": 39 of 42 subscriptions' budgets
+    # are not the estate's budgets, and a rule that passes on "no budget is missing a notification" would pass on them.
+    #
+    # When the collect pass already read the dataset (`governance.governanceRead`), its rows AND its flag and reason are
+    # used as they are -- an empty array there is a real answer, and re-asking would only repeat a read that failed.
+    # Without that marker (-Source TypedQueries, or rows an older collect left behind) this function reads the dataset
+    # itself and decides the flag from its own reads.
+    $governanceFromCollectPass = $false
+    if ($Collect.PSObject.Properties['governance'] -and $null -ne $Collect.governance -and
+        $Collect.governance.PSObject.Properties['governanceRead']) {
+        $governanceFromCollectPass = [bool]$Collect.governance.governanceRead
+    }
+    function Get-GovCollectedValue([string] $Name) {
+        if ($Collect.PSObject.Properties['governance'] -and $null -ne $Collect.governance -and
+            $Collect.governance.PSObject.Properties[$Name]) { return $Collect.governance.$Name }
+        return $null
+    }
+    $govSummaries = [System.Collections.Generic.List[object]]::new()
+
     # 2) policy assignments - keep the nested `properties` object so rule JSONPaths
     #    (@.properties.enforcementMode / .parameters / .displayName) resolve unchanged.
     $policy = Get-GovAlreadyCollected 'policyAssignments'
-    $policyAssignmentsAvailable = $policy.Count -gt 0
-    if ($policy.Count -gt 0) {
+    $policyAssignmentsAvailable = $false
+    $policyAssignmentsReason = $null
+    if ($governanceFromCollectPass) {
+        $policyAssignmentsAvailable = [bool](Get-GovCollectedValue 'policyAssignmentsAvailable')
+        $policyAssignmentsReason = Get-GovCollectedValue 'policyAssignmentsReason'
+        Write-Verbose "Import-Governance: reusing $($policy.Count) policy assignments from the collect pass (AB#6779), available=$policyAssignmentsAvailable."
+    }
+    elseif ($policy.Count -gt 0) {
+        $policyAssignmentsAvailable = $true
         Write-Verbose "Import-Governance: reusing $($policy.Count) policy assignments from the collect pass (AB#6779)."
     }
     else {
+        $policyFailed = 0
         try {
             $policy = Invoke-GovArg @'
 policyresources
 | where type =~ "microsoft.authorization/policyassignments"
 | project name, id, type, properties
 '@
-            $policyAssignmentsAvailable = $true
         }
         catch {
-            $policyAssignmentsAvailable = $false
+            $policyFailed = 1
             Write-Warning "Import-Governance: policy-assignment query failed: $($_.Exception.Message)"
         }
+        $summary = Get-ScoutGovernanceReadSummary -Label 'Policy assignments' -Unit 'query scope(s)' -Asked 1 -Failed $policyFailed
+        $policyAssignmentsAvailable = [bool]$summary.Available
+        $policyAssignmentsReason = $summary.Reason
+        $govSummaries.Add($summary)
     }
 
     # 3) role assignments - properties.principalType drives CAF-IDN-01/05.
     $roles = Get-GovAlreadyCollected 'roleAssignments'
-    $roleAssignmentsAvailable = $roles.Count -gt 0
-    if ($roles.Count -gt 0) {
+    $roleAssignmentsAvailable = $false
+    $roleAssignmentsReason = $null
+    if ($governanceFromCollectPass) {
+        $roleAssignmentsAvailable = [bool](Get-GovCollectedValue 'roleAssignmentsAvailable')
+        $roleAssignmentsReason = Get-GovCollectedValue 'roleAssignmentsReason'
+        Write-Verbose "Import-Governance: reusing $($roles.Count) role assignments from the collect pass (AB#6779), available=$roleAssignmentsAvailable."
+    }
+    elseif ($roles.Count -gt 0) {
+        $roleAssignmentsAvailable = $true
         Write-Verbose "Import-Governance: reusing $($roles.Count) role assignments from the collect pass (AB#6779)."
     }
     else {
+        $roleFailed = 0
         try {
             $roles = Invoke-GovArg @'
 authorizationresources
 | where type =~ "microsoft.authorization/roleassignments"
 | project name, id, type, properties
 '@
-            $roleAssignmentsAvailable = $true
         }
         catch {
-            $roleAssignmentsAvailable = $false
+            $roleFailed = 1
             Write-Warning "Import-Governance: role-assignment query failed: $($_.Exception.Message)"
         }
+        $summary = Get-ScoutGovernanceReadSummary -Label 'Role assignments' -Unit 'query scope(s)' -Asked 1 -Failed $roleFailed
+        $roleAssignmentsAvailable = [bool]$summary.Available
+        $roleAssignmentsReason = $summary.Reason
+        $govSummaries.Add($summary)
     }
 
     # 4/5) budgets + resource locks - neither is indexed by Resource Graph, so pull
@@ -211,14 +273,30 @@ authorizationresources
     # hand would be wrong the other way round: appending a second copy of the budgets to a set the
     # collect pass already supplied would double every budget row.
     $allSubIds = @($subIds)
-    $budgetsReused = $budgets.Count -gt 0
-    $locksReused = $locks.Count -gt 0
-    $budgetsAvailable = $budgetsReused -or $subIds.Count -gt 0
-    $resourceLocksAvailable = $locksReused -or $subIds.Count -gt 0
+    $budgetsReused = $governanceFromCollectPass -or $budgets.Count -gt 0
+    $locksReused = $governanceFromCollectPass -or $locks.Count -gt 0
+    $budgetsAvailable = $false; $budgetsReason = $null
+    $resourceLocksAvailable = $false; $resourceLocksReason = $null
+    if ($budgetsReused) {
+        if ($governanceFromCollectPass) {
+            $budgetsAvailable = [bool](Get-GovCollectedValue 'budgetsAvailable')
+            $budgetsReason = Get-GovCollectedValue 'budgetsReason'
+        }
+        else { $budgetsAvailable = $true }
+    }
+    if ($locksReused) {
+        if ($governanceFromCollectPass) {
+            $resourceLocksAvailable = [bool](Get-GovCollectedValue 'resourceLocksAvailable')
+            $resourceLocksReason = Get-GovCollectedValue 'resourceLocksReason'
+        }
+        else { $resourceLocksAvailable = $true }
+    }
     if ($budgetsReused -or $locksReused) {
         Write-Verbose "Import-Governance: reusing $($budgets.Count) budgets and $($locks.Count) resource locks from the collect pass (AB#6779)."
     }
     if ($budgetsReused -and $locksReused) { $subIds = @() }
+    $budgetsFailed = 0; $budgetStatus = [System.Collections.Generic.List[string]]::new()
+    $locksFailed = 0; $lockStatus = [System.Collections.Generic.List[string]]::new()
     foreach ($sub in $subIds) {
         if (-not $budgetsReused) {
             try {
@@ -227,10 +305,10 @@ authorizationresources
                     $val = ($resp.Content | ConvertFrom-Json -Depth 100).value
                     if ($val) { $budgets += $val }
                 }
-                else { $budgetsAvailable = $false }
+                else { $budgetsFailed++; $budgetStatus.Add([string]$resp.StatusCode) }
             }
             catch {
-                $budgetsAvailable = $false
+                $budgetsFailed++
                 Write-Warning "Import-Governance: budgets read failed for $sub`: $($_.Exception.Message)"
             }
         }
@@ -242,15 +320,26 @@ authorizationresources
                     $val = ($resp.Content | ConvertFrom-Json -Depth 100).value
                     if ($val) { $locks += $val }
                 }
-                else { $resourceLocksAvailable = $false }
+                else { $locksFailed++; $lockStatus.Add([string]$resp.StatusCode) }
             }
             catch {
-                $resourceLocksAvailable = $false
+                $locksFailed++
                 Write-Warning "Import-Governance: resource-lock read failed for $sub`: $($_.Exception.Message)"
             }
         }
     }
-
+    $noSubscriptions = 'No subscription was available to read from.'
+    if (-not $budgetsReused) {
+        $summary = Get-ScoutGovernanceReadSummary -Label 'Budgets' -Unit 'subscription(s)' -Asked $subIds.Count -Failed $budgetsFailed -StatusCode $budgetStatus.ToArray() -NothingAskedReason "Budgets were not read. $noSubscriptions"
+        $budgetsAvailable = [bool]$summary.Available; $budgetsReason = $summary.Reason; $govSummaries.Add($summary)
+    }
+    if (-not $locksReused) {
+        $summary = Get-ScoutGovernanceReadSummary -Label 'Resource locks' -Unit 'subscription(s)' -Asked $subIds.Count -Failed $locksFailed -StatusCode $lockStatus.ToArray() -NothingAskedReason "Resource locks were not read. $noSubscriptions"
+        $resourceLocksAvailable = [bool]$summary.Available; $resourceLocksReason = $summary.Reason; $govSummaries.Add($summary)
+    }
+    foreach ($summary in $govSummaries) {
+        if ($summary.Reason -and $summary.Asked -gt 0) { Write-Warning "Import-Governance: $($summary.Reason)" }
+    }
     # 6) Azure RBAC PIM schedules: eligibility (who CAN elevate) and role assignment schedules
     #    (who has access now, and whether it needed an activation). The collect pass reads them
     #    once per subscription; reuse that answer when it asked, otherwise ask here so the typed
@@ -262,10 +351,6 @@ authorizationresources
     }
     $rbac = $null
     if ($rbacRead) {
-        function Get-GovCollectedValue([string] $Name) {
-            if ($Collect.governance.PSObject.Properties[$Name]) { return $Collect.governance.$Name }
-            return $null
-        }
         $rbac = [pscustomobject]@{
             pimEligibility                  = Get-GovAlreadyCollected 'pimEligibility'
             pimEligibilityAvailable         = [bool](Get-GovCollectedValue 'pimEligibilityAvailable')
@@ -300,14 +385,22 @@ authorizationresources
     # leaving real policy/role/MG objects untouched.
     $gov = [pscustomobject]@{
         managementGroups      = @($mgs     | Where-Object { $_ })
+        managementGroupsAvailable = [bool]$mgSummary.Available
+        managementGroupsReason = $mgSummary.Reason
         policyAssignmentsAvailable = $policyAssignmentsAvailable
+        policyAssignmentsReason = $policyAssignmentsReason
         policyAssignments     = @($policy  | Where-Object { $_ })
         roleAssignmentsAvailable = $roleAssignmentsAvailable
+        roleAssignmentsReason = $roleAssignmentsReason
         roleAssignments       = @($roles   | Where-Object { $_ })
         budgetsAvailable      = $budgetsAvailable
+        budgetsReason         = $budgetsReason
         budgets               = @($budgets | Where-Object { $_ })
         resourceLocksAvailable = $resourceLocksAvailable
+        resourceLocksReason   = $resourceLocksReason
         resourceLocks         = @($locks   | Where-Object { $_ })
+        # Issue #104: true when the collect pass read the four datasets above; this function then reused them.
+        governanceRead        = $governanceFromCollectPass
         # Azure RBAC PIM schedules -- see NOTES. Same keys as Invoke-Collect's governance block.
         pimEligibilityAvailable = [bool]$rbac.pimEligibilityAvailable
         pimEligibilityReason  = $rbac.pimEligibilityReason
@@ -320,6 +413,22 @@ authorizationresources
         classicAdministrators = @()   # retired ARM API - see NOTES
     }
     $Collect | Add-Member -NotePropertyName governance -NotePropertyValue $gov -Force
+
+    # Issue #104: a dataset THIS function read, in part, is a Partial row in the collect's collection health (counts only),
+    # the same row the raw pass writes for the datasets it reads. A reused dataset already has its row.
+    if ($Collect.PSObject.Properties['_meta'] -and $null -ne $Collect._meta -and $Collect._meta.PSObject.Properties['collectionHealth']) {
+        $partialRows = @(
+            foreach ($summary in @($mgSummary) + @($govSummaries)) {
+                if ($null -eq $summary -or $summary.Available -or $summary.Asked -le 0) { continue }
+                [pscustomobject]@{
+                    Dataset = [string]$summary.Label; Source = 'Data completeness'; Operation = 'Read every scope'; Status = 'Partial'
+                    Reason = [string]$summary.Reason; ScopesAsked = $summary.Asked; ScopesAnswered = $summary.Answered; ScopesFailed = $summary.Failed
+                    ResourceTypes = @(); Collectors = @()
+                }
+            }
+        )
+        if ($partialRows.Count -gt 0) { $Collect._meta.collectionHealth = @($Collect._meta.collectionHealth) + $partialRows }
+    }
 
     Write-Verbose ("Import-Governance: MGs={0} policyAssignments={1} roleAssignments={2} budgets={3} locks={4}" -f `
             @($mgs).Count, @($policy).Count, @($roles).Count, @($budgets).Count, @($locks).Count)

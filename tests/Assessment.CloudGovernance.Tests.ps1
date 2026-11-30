@@ -49,6 +49,7 @@ BeforeAll {
                 resourceLocksAvailable     = $true
                 pimEligibilityAvailable    = $true
                 pimEligibility             = @([pscustomobject]@{ id = 'sched1'; principalId = 'p1'; principalType = 'User'; roleDefinitionName = 'Owner'; privilegedRole = $true; accessType = 'Eligible' })
+                managementGroupsAvailable = $true
                 managementGroups = @(
                     [pscustomobject]@{ name = 'root' }, [pscustomobject]@{ name = 'platform' }, [pscustomobject]@{ name = 'landingzones' }
                 )
@@ -78,6 +79,7 @@ BeforeAll {
                 scheduledQueryRules   = @()
             }
             security = [pscustomobject]@{
+                defenderPlansComplete = $true
                 defenderPlans = @(
                     [pscustomobject]@{ name = 'VirtualMachines'; properties = [pscustomobject]@{ pricingTier = 'Standard' } }
                     [pscustomobject]@{ name = 'AI'; properties = [pscustomobject]@{ pricingTier = 'Standard' } }
@@ -124,13 +126,14 @@ BeforeAll {
                 pimEligibilityAvailable    = $false
                 policyAssignments = @()
                 managementGroups  = @()
+                managementGroupsAvailable = $true
                 budgets           = @()
                 resourceLocks     = @()
                 pimEligibility    = @()
             }
             management = [pscustomobject]@{ logAnalyticsWorkspaces = @(); deployments = @() }
             monitor    = [pscustomobject]@{ activityLogAlertRules = @(); metricAlertRules = @(); scheduledQueryRules = @() }
-            security   = [pscustomobject]@{ defenderPlans = @(); defenderAlerts = @() }
+            security   = [pscustomobject]@{ defenderPlans = @(); defenderPlansComplete = $true; defenderAlerts = @() }
             tags       = @()
             advisor    = @()
             advisorAvailable = $true

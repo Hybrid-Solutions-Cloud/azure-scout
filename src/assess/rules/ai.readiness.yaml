@@ -133,7 +133,7 @@ rules:
     title: "AIRDY-GS-08. Defender for Cloud threat protection for AI services is enabled"
     severity: high
     query: "$.security.defenderPlans[?(@.name == 'AI' && @.properties.pricingTier == 'Standard')]"
-    assert: { type: exists, gate: "$.domains.ai.cognitiveAccounts[*]" }
+    assert: { type: exists, gate: "$.domains.ai.cognitiveAccounts[*]", completeGate: "$.security.defenderPlansComplete" }
     remediation: "AIRDY-GS-08. No subscription has the Defender for AI services plan on the Standard tier. Enable it to detect prompt injection, data leakage and wallet abuse against AI workloads (checked across the estate, not per subscription)."
     manual: false
   - id: AIRDY-GS-09

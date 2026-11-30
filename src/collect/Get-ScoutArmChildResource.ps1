@@ -1342,7 +1342,9 @@ function Get-ScoutArmChildResource {
             if ($NullWhenAbsent) { return $null }
             return 0
         }
-        return @($Found.Value).Count
+        # Blank entries are not entries: the SQL security alert policy returns mailAddresses: ["] when none
+        # is configured (issue #106), which counted as one address.
+        return @($Found.Value | Where-Object { $null -ne $_ -and -not ($_ -is [string] -and [string]::IsNullOrWhiteSpace($_)) }).Count
     }
 
     function Get-NamespaceSkuName {

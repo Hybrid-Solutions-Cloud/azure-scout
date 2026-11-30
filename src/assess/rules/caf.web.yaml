@@ -63,6 +63,6 @@ rules:
       mode: "leftMatched"
       leftLabel: "web app configuration"
       rightLabel: "web app"
-    assert: { type: countEquals, value: 0, gate: "$.domains.web.webAppConfigMeasured" }
+    assert: { type: countEquals, value: 0, gate: "$.domains.web.webAppConfigMeasured", completeGate: "$.domains.web.webAppConfigComplete" }
     remediation: "The web apps listed have Always On off or no Health Check path set. Turn Always On on (Basic tier or above) so the app is not unloaded when idle, and set a Health Check path so App Service removes unhealthy instances from rotation. Sites on a Free or Shared plan cannot use Always On: move production sites to Basic or above. A site that is not production (a test or staging site) is an accepted exception."
     manual: false

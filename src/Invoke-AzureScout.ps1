@@ -1145,6 +1145,16 @@ Function Invoke-AzureScout {
         # evidence is unavailable, the inventory-only React fallback can fill this same folder
         # instead of leaving `assessment-report` empty and hiding the usable report in `_01`.
         $deferredAssessArgs.ReservedRunPath = Join-Path $DefaultPath 'assessment-report'
+        # Issue #104. A combined run's drift history used to live under its own run folder, so every run saw an
+        # empty history and drift never compared anything (the run id was also always 'assessment-report').
+        # Same shared folder an assessment-only run uses: one history per base folder, the run id qualified by
+        # the run folder, and -- because two tenants can share a base folder -- the history is keyed by tenant
+        # (Get-ScoutDrift -ScopeId), so drift compares a run with the previous run of the SAME tenant. A
+        # multi-tenant child is invoked with -ReportDir = its own tenant folder and -Force, which makes that
+        # folder the base: tenants stay separate by construction.
+        if ($ReportingPath -is [System.Collections.IDictionary] -and $ReportingPath.Contains('BasePath') -and $ReportingPath['BasePath']) {
+            $deferredAssessArgs.HistoryPath = Join-Path ([string]$ReportingPath['BasePath']) '.scout-history'
+        }
     }
     if ($deferredInventoryOutputArgs) { $deferredInventoryOutputArgs.OutputPath = $DefaultPath }
 
