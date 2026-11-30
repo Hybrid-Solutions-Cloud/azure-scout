@@ -1103,4 +1103,89 @@ Describe 'Get-ScoutArmChildResource - per-resource settings (AB#9300 phase 4, ba
         @($script:ArmCalls | Where-Object { $_ -match 'api-version=2021-05-01-preview$' }).Count | Should -Be 14
     }
 }
+
+Describe 'Get-ScoutArmChildResource - storage child lists (#107, #108)' {
+    BeforeEach {
+        $script:ArmCalls = [System.Collections.Generic.List[string]]::new()
+        function global:Invoke-AzRestMethod {
+            param([string]$Path, [string]$Method, [Parameter(ValueFromRemainingArguments)]$Rest)
+            $null = $Method, $Rest
+            $script:ArmCalls.Add($Path)
+            $item = @{ id = (($Path -split '\?')[0] + '/one'); name = 'one'; properties = @{ publicAccess = 'None'; shareQuota = 5 } }
+            [pscustomobject]@{ StatusCode = 200; Content = (@{ value = @($item) } | ConvertTo-Json -Depth 6) }
+        }
+    }
+
+    It 'asks a Premium general-purpose account about blob containers only, and a Standard one about all four' {
+        $parents = @(
+            Get-TestParent -Type 'microsoft.storage/storageaccounts' -Name 'premium-gpv2' -Kind 'StorageV2' -Sku 'Premium_LRS'
+            Get-TestParent -Type 'microsoft.storage/storageaccounts' -Name 'standard-gpv2' -Kind 'StorageV2' -Sku 'Standard_LRS'
+        )
+        $null = Get-ScoutArmChildResource -Resources $parents `
+            -Dataset StorageBlobContainers, StorageFileShares, StorageQueues, StorageTables, StorageFileServiceProperties, StorageLifecyclePolicies
+
+        $premiumCalls = @($script:ArmCalls | Where-Object { $_ -match '/premium-gpv2/' })
+        $premiumCalls.Count | Should -Be 1
+        $premiumCalls[0] | Should -Match '/blobServices/default/containers\?'
+        @($script:ArmCalls | Where-Object { $_ -match '/standard-gpv2/' }).Count | Should -Be 6
+    }
+
+    It 'reads a Premium account from its SKU tier when the SKU name is absent' {
+        $parent = Get-TestParent -Type 'microsoft.storage/storageaccounts' -Name 'premium-tier' -Kind 'Storage'
+        $parent | Add-Member -NotePropertyName sku -NotePropertyValue @{ tier = 'Premium' } -Force
+        $null = Get-ScoutArmChildResource -Resources @($parent) -Dataset StorageQueues, StorageTables
+        $script:ArmCalls.Count | Should -Be 0
+    }
+
+    It 'records FeatureNotSupportedForAccount as NotApplicable, without a warning or failed health' {
+        function global:Invoke-AzRestMethod {
+            param([string]$Path, [string]$Method, [Parameter(ValueFromRemainingArguments)]$Rest)
+            $null = $Path, $Method, $Rest
+            [pscustomobject]@{ StatusCode = 400; Content = '{"error":{"code":"FeatureNotSupportedForAccount","message":"Queue is not supported for the account."}}' }
+        }
+        $parent = Get-TestParent -Type 'microsoft.storage/storageaccounts' -Name 'odd-shape' -Kind 'StorageV2'
+        $health = [System.Collections.Generic.List[object]]::new()
+        $operations = [System.Collections.Generic.List[object]]::new()
+
+        $rows = @(Get-ScoutArmChildResource -Resources @($parent) -Dataset StorageQueues `
+                -CollectionHealth $health -SourceOperations $operations -WarningVariable warned -WarningAction SilentlyContinue)
+
+        $rows.Count | Should -Be 0
+        @($warned).Count | Should -Be 0
+        @($health).Count | Should -Be 0
+        $operations[0].Status | Should -Be 'NotApplicable'
+    }
+
+    It 'keeps the whole child on storage list rows, one per account, with the parent id on each operation' {
+        $parents = @(
+            Get-TestParent -Type 'microsoft.storage/storageaccounts' -Name 'acct-a' -Kind 'StorageV2'
+            Get-TestParent -Type 'microsoft.storage/storageaccounts' -Name 'acct-b' -Kind 'StorageV2'
+        )
+        $operations = [System.Collections.Generic.List[object]]::new()
+
+        $rows = @(Get-ScoutArmChildResource -Resources $parents -Dataset StorageBlobContainers, StorageFileShares -SourceOperations $operations)
+
+        $rows.Count | Should -Be 4
+        @($rows | Where-Object TYPE -eq 'AZSC/ARMChild/StorageBlobContainers').Count | Should -Be 2
+        $rows[0].properties.publicAccess | Should -Be 'None' -Because 'container rows keep publicAccess, which no allow-list names'
+        $rows[0].PARENTNAME | Should -Be 'acct-a'
+        @($operations.ParentId | Sort-Object -Unique) | Should -Be @($parents.id | Sort-Object)
+    }
+
+    It 'does not retry a request that waited out the HTTP client timeout' {
+        function global:Invoke-AzRestMethod {
+            param([string]$Path, [string]$Method, [Parameter(ValueFromRemainingArguments)]$Rest)
+            $null = $Method, $Rest
+            $script:ArmCalls.Add($Path)
+            throw 'The request was canceled due to the configured HttpClient.Timeout of 100 seconds elapsing.'
+        }
+        $parent = Get-TestParent -Type 'microsoft.storage/storageaccounts' -Name 'hangs' -Kind 'StorageV2'
+
+        $rows = @(Get-ScoutArmChildResource -Resources @($parent) -Dataset StorageBlobContainers -WarningVariable warned -WarningAction SilentlyContinue)
+
+        $rows.Count | Should -Be 0
+        $script:ArmCalls.Count | Should -Be 1
+        @($warned).Count | Should -Be 1
+    }
+}
 }

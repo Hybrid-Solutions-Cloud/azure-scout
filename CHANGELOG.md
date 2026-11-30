@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Storage child sweep stalled on unresponsive accounts (#107).** Blob containers, file shares, queues and
+  tables were read one storage account at a time, so an account whose control-plane list hung held the whole
+  sweep for a full HTTP timeout (about five minutes with Az's own retries), once per dataset. The four lists
+  now join the per-parent parallel batch (eight requests at a time), and a request that waits out the HTTP
+  client timeout is not retried again by the fetch loop.
+- **Premium general-purpose storage accounts were asked for files, queues and tables (#108).** A `Storage` or
+  `StorageV2` account on a Premium SKU holds page blobs only; it is now asked about blob containers only. Any
+  other `FeatureNotSupportedForAccount` answer from a storage list is recorded as `NotApplicable` instead of a
+  failure and a warning.
+
 ## [3.18.21] - 2026-11-26 - assessment-only runs collect the same data as combined runs
 
 ### Fixed

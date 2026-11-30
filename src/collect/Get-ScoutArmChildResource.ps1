@@ -983,7 +983,14 @@ function Get-ScoutArmChildResource {
                         break
                     }
                     catch {
-                        if ($transportAttempt -lt $maxTransportAttempts -and [string]$_.Exception.Message -match '(?i)error occurred while sending the request|transport connection|forcibly closed|timed out|TaskCanceled|operation was canceled|connection (was )?(closed|reset|aborted)|No such host is known') {
+                        # A client-side timeout (the request waited the full HttpClient timeout) is NOT
+                        # retried here. A storage account whose control-plane list hangs hangs every time,
+                        # and Invoke-AzRestMethod has already retried it internally -- about five minutes
+                        # per account per dataset, seen live (#107). Dropped connections keep the retry
+                        # budget: they fail fast and usually recover.
+                        $transportMessage = [string]$_.Exception.Message
+                        $isClientTimeout = $transportMessage -match '(?i)HttpClient\.Timeout'
+                        if (-not $isClientTimeout -and $transportAttempt -lt $maxTransportAttempts -and $transportMessage -match '(?i)error occurred while sending the request|transport connection|forcibly closed|timed out|TaskCanceled|operation was canceled|connection (was )?(closed|reset|aborted)|No such host is known') {
                             Start-Sleep -Milliseconds ([int](1000 * [Math]::Pow(2, $transportAttempt - 1)))
                             continue
                         }
@@ -1177,6 +1184,15 @@ function Get-ScoutArmChildResource {
             }
             return $null
         }
+        # A storage account that does not offer the service asked about answers 400
+        # FeatureNotSupportedForAccount ("Queue is not supported for the account"). Test-StorageServiceSupported
+        # keeps the known account shapes from being asked at all; this catches any shape it does not
+        # know. The account has nothing of that kind to read, so it is not a failure (#108).
+        if ($StatusCode -eq 400 -and $DatasetName -like 'Storage*' -and $Message -match '(?i)FeatureNotSupportedForAccount') {
+            Write-ArmChildOperation @Operation -Uri $CurrentPath -Status 'NotApplicable' -Reason "Not applicable: the storage account '$ParentName' does not support this service."
+            if ($null -ne $Outcome) { $Outcome['Answered'] = $true }
+            return $null
+        }
         if ($NotFoundIsEmpty -and $StatusCode -eq 404) {
             Write-ArmChildOperation @Operation -Uri $CurrentPath -Status 'Empty'
             if ($null -ne $Outcome) { $Outcome['Answered'] = $true }
@@ -1232,6 +1248,28 @@ function Get-ScoutArmChildResource {
 
         $Kind = [string](Get-ArmParentValue -InputObject $Parent -Name @('kind', 'KIND'))
         if ([string]::IsNullOrWhiteSpace($Kind)) { return $true }
+
+        # A Premium-performance general-purpose account (kind Storage or StorageV2, SKU tier Premium,
+        # e.g. Premium_LRS) stores page blobs only: it has no file, queue or table service and no
+        # lifecycle management, and answers 400 FeatureNotSupportedForAccount when asked (#108). The
+        # kind alone cannot tell it apart from a Standard account, so the SKU decides.
+        if ($Kind -in @('Storage', 'StorageV2')) {
+            $Sku = Get-ArmParentValue -InputObject $Parent -Name @('sku', 'SKU')
+            $SkuTier = ''
+            $SkuName = ''
+            if ($Sku -is [System.Collections.IDictionary]) {
+                $SkuTier = [string]$Sku['tier']
+                $SkuName = [string]$Sku['name']
+            }
+            elseif ($null -ne $Sku) {
+                $TierProperty = $Sku.PSObject.Properties['tier']
+                $NameProperty = $Sku.PSObject.Properties['name']
+                if ($TierProperty) { $SkuTier = [string]$TierProperty.Value }
+                if ($NameProperty) { $SkuName = [string]$NameProperty.Value }
+            }
+            if ($SkuTier -ieq 'Premium' -or $SkuName -like 'Premium_*') { return $Service -eq 'Blob' }
+        }
+
         switch ($Service) {
             'Blob'  { return $Kind -in @('Storage', 'StorageV2', 'BlobStorage', 'BlockBlobStorage') }
             'File'  { return $Kind -in @('Storage', 'StorageV2', 'FileStorage') }
@@ -1614,7 +1652,8 @@ function Get-ScoutArmChildResource {
     # record and warning is produced by the single-threaded apply, in the order a sequential sweep
     # would have produced them, so the two modes are indistinguishable except for the clock.
     #
-    # The other datasets (ML, Sentinel, AVD, Storage containers/queues/tables, Backup, Reservations,
+    # The storage child lists (containers, file shares, queues, tables) joined this batch in #107.
+    # The other datasets (ML, Sentinel, AVD, Backup, Reservations,
     # Azure Local) stay sequential on purpose: several make a dependent second call per child (an ML
     # dataset's latest version, an endpoint's deployments), and none is large.
     $ParallelDatasets = @(
@@ -1624,6 +1663,14 @@ function Get-ScoutArmChildResource {
         # Storage Lifecycle Policies worksheet reads the rule list; ConvertFrom-ScoutInventory reduces it
         # to counts for collect.json.
         'StorageLifecyclePolicies',
+        # #107 -- the four storage child lists are one independent GET per storage account too. Run one
+        # at a time, a few accounts whose list hangs held the whole sweep for a full HTTP timeout each,
+        # once per dataset; in the batch they cost one timeout slot among eight. Like the two above,
+        # they keep the WHOLE child (container publicAccess, share quota...), not an allow-list.
+        'StorageBlobContainers',
+        'StorageFileShares',
+        'StorageQueues',
+        'StorageTables',
         'StorageBlobServiceProperties',
         'StorageFileServiceProperties',
         'SqlServerAuditing',
@@ -1820,6 +1867,32 @@ function Get-ScoutArmChildResource {
                 foreach ($Parent in $StorageAccountParents) {
                     if (-not (Test-StorageServiceSupported -Parent $Parent -Service Lifecycle)) { continue }
                     @{ Parent = $Parent; Suffix = '/managementPolicies/default?api-version=2023-05-01'; NotFoundIsEmpty = $true }
+                }
+            }
+            # The four storage child lists (#107). NotFoundIsEmpty stays off, as it was when they ran
+            # one at a time: a list endpoint answers an empty `value`, so a 404 here is a real failure.
+            'StorageBlobContainers' {
+                foreach ($Parent in $StorageAccountParents) {
+                    if (-not (Test-StorageServiceSupported -Parent $Parent -Service Blob)) { continue }
+                    @{ Parent = $Parent; Suffix = '/blobServices/default/containers?api-version=2023-05-01'; NotFoundIsEmpty = $false }
+                }
+            }
+            'StorageFileShares' {
+                foreach ($Parent in $StorageAccountParents) {
+                    if (-not (Test-StorageServiceSupported -Parent $Parent -Service File)) { continue }
+                    @{ Parent = $Parent; Suffix = '/fileServices/default/shares?api-version=2023-05-01'; NotFoundIsEmpty = $false }
+                }
+            }
+            'StorageQueues' {
+                foreach ($Parent in $StorageAccountParents) {
+                    if (-not (Test-StorageServiceSupported -Parent $Parent -Service Queue)) { continue }
+                    @{ Parent = $Parent; Suffix = '/queueServices/default/queues?api-version=2023-05-01'; NotFoundIsEmpty = $false }
+                }
+            }
+            'StorageTables' {
+                foreach ($Parent in $StorageAccountParents) {
+                    if (-not (Test-StorageServiceSupported -Parent $Parent -Service Table)) { continue }
+                    @{ Parent = $Parent; Suffix = '/tableServices/default/tables?api-version=2023-05-01'; NotFoundIsEmpty = $false }
                 }
             }
             'StorageBlobServiceProperties' {
@@ -2401,79 +2474,20 @@ function Get-ScoutArmChildResource {
                 }
             }
 
-            # --- Storage children (AB#6834) --------------------------------------------------------
+            # --- Storage children (AB#6834, AB#7087, AB#7090) ----------------------------------------
             #
-            # Also control plane. `blobServices/default/containers` returns each container's
-            # `publicAccess` level -- the property that answers "is anything in this account
-            # anonymously reachable", which a storage-account list cannot. Listing containers is
-            # `Microsoft.Storage/storageAccounts/blobServices/containers/read`, held by Reader.
-            # Nothing here reads a blob, a file, or an account key.
-            'StorageBlobContainers' {
-                foreach ($Parent in $StorageAccountParents) {
-                    if (-not (Test-StorageServiceSupported -Parent $Parent -Service Blob)) { continue }
-                    $Base = [string](Get-ArmParentValue -InputObject $Parent -Name @('id', 'ID'))
-                    $Content = Get-ArmChildContent -Path "$Base/blobServices/default/containers?api-version=2023-05-01" -DatasetName $DatasetName -ParentName (
-                        Get-ArmParentValue -InputObject $Parent -Name @('name', 'NAME')
-                    )
-                    foreach ($Child in @(Get-ArmChildItemSet -Content $Content)) {
-                        ConvertTo-ArmChildRow -Child $Child -Parent $Parent -DatasetName $DatasetName
-                    }
-                }
-            }
-            'StorageFileShares' {
-                foreach ($Parent in $StorageAccountParents) {
-                    if (-not (Test-StorageServiceSupported -Parent $Parent -Service File)) { continue }
-                    $Base = [string](Get-ArmParentValue -InputObject $Parent -Name @('id', 'ID'))
-                    $Content = Get-ArmChildContent -Path "$Base/fileServices/default/shares?api-version=2023-05-01" -DatasetName $DatasetName -ParentName (
-                        Get-ArmParentValue -InputObject $Parent -Name @('name', 'NAME')
-                    )
-                    foreach ($Child in @(Get-ArmChildItemSet -Content $Content)) {
-                        ConvertTo-ArmChildRow -Child $Child -Parent $Parent -DatasetName $DatasetName
-                    }
-                }
-            }
-            # StorageLifecyclePolicies is one of the per-parent datasets read by the shared apply step
-            # below (a singleton, not a list: an account with no policy returns 404, ordinary empty data
-            # that must not become a warning or a transcript error).
-
-            # --- Storage queues (AB#7087, Story AB#7059, Feature AB#7069, Epic AB#7099) -------------
+            # StorageBlobContainers, StorageFileShares, StorageQueues and StorageTables are one GET per
+            # storage account and are read by the shared per-parent apply step below (#107); their
+            # requests are built in Get-ArmWorkItem. All four are control plane and need only Reader:
+            # `blobServices/default/containers` returns each container's `publicAccess` level (the
+            # property that answers "is anything in this account anonymously reachable");
+            # `fileServices/default/shares`, `queueServices/default/queues` and
+            # `tableServices/default/tables` return names and metadata only. Nothing reads a blob, a
+            # file, a queue message, a table entity or an account key. None of the four has a Resource
+            # Graph table of its own.
             #
-            # Same reasoning as StorageBlobContainers/StorageFileShares directly above: Queue
-            # Storage has no Resource Graph table of its own -- `queueServices/default/queues` is
-            # a control-plane list under the storage account, `Microsoft.Storage/storageAccounts/
-            # queueServices/queues/read`, held by Reader. Returns metadata only (name + the
-            # `metadata` key/value bag a caller attached); no queue message is ever read.
-            'StorageQueues' {
-                foreach ($Parent in $StorageAccountParents) {
-                    if (-not (Test-StorageServiceSupported -Parent $Parent -Service Queue)) { continue }
-                    $Base = [string](Get-ArmParentValue -InputObject $Parent -Name @('id', 'ID'))
-                    $Content = Get-ArmChildContent -Path "$Base/queueServices/default/queues?api-version=2023-05-01" -DatasetName $DatasetName -ParentName (
-                        Get-ArmParentValue -InputObject $Parent -Name @('name', 'NAME')
-                    )
-                    foreach ($Child in @(Get-ArmChildItemSet -Content $Content)) {
-                        ConvertTo-ArmChildRow -Child $Child -Parent $Parent -DatasetName $DatasetName
-                    }
-                }
-            }
-
-            # --- Table Storage (AB#7090, Story AB#7071/AB#7059, Feature AB#7069, Epic AB#7099) ------
-            #
-            # Same reasoning as StorageQueues directly above: Table Storage has no Resource Graph
-            # table of its own -- `tableServices/default/tables` is a control-plane list under the
-            # storage account, `Microsoft.Storage/storageAccounts/tableServices/tables/read`, held
-            # by Reader. Returns table name and metadata only; no table entity/row is ever read.
-            'StorageTables' {
-                foreach ($Parent in $StorageAccountParents) {
-                    if (-not (Test-StorageServiceSupported -Parent $Parent -Service Table)) { continue }
-                    $Base = [string](Get-ArmParentValue -InputObject $Parent -Name @('id', 'ID'))
-                    $Content = Get-ArmChildContent -Path "$Base/tableServices/default/tables?api-version=2023-05-01" -DatasetName $DatasetName -ParentName (
-                        Get-ArmParentValue -InputObject $Parent -Name @('name', 'NAME')
-                    )
-                    foreach ($Child in @(Get-ArmChildItemSet -Content $Content)) {
-                        ConvertTo-ArmChildRow -Child $Child -Parent $Parent -DatasetName $DatasetName
-                    }
-                }
-            }
+            # StorageLifecyclePolicies is read by the same apply step (a singleton, not a list: an
+            # account with no policy returns 404, ordinary empty data that must not become a warning).
 
             # --- Backup vault instances (AB#6833) --------------------------------------------------
             #
@@ -2598,7 +2612,7 @@ function Get-ScoutArmChildResource {
                         # ResourceDiagnosticSettings keeps the whole setting (the worksheet shows its
                         # destinations) and so does StorageLifecyclePolicies (its worksheet lists the rules);
                         # every other dataset keeps only its allow-listed scalars.
-                        $RowChild = if ($DatasetName -in @('ResourceDiagnosticSettings', 'StorageLifecyclePolicies')) { $Child } else {
+                        $RowChild = if ($DatasetName -in @('ResourceDiagnosticSettings', 'StorageLifecyclePolicies', 'StorageBlobContainers', 'StorageFileShares', 'StorageQueues', 'StorageTables')) { $Child } else {
                             ConvertTo-ArmSafeChild -Child $Child -DatasetName $DatasetName -Extra $Item.Extra
                         }
                         ConvertTo-ArmChildRow -Child $RowChild -Parent $Item.Parent -DatasetName $DatasetName
