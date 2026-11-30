@@ -63,7 +63,7 @@ rules:
     title: "WAF-CO-07. Lifecycle management policy configured for storage accounts"
     severity: low
     query: "$.domains.storage.lifecyclePolicies[?(@.enabledRuleCount == 0)]"
-    assert: { type: countEquals, value: 0, gate: "$.domains.storage.lifecyclePoliciesMeasured" }
+    assert: { type: countEquals, value: 0, gate: "$.domains.storage.lifecyclePoliciesMeasured", completeGate: "$.domains.storage.lifecyclePoliciesComplete" }
     remediation: "WAF-CO-07. The storage accounts listed have no enabled lifecycle management rule (no policy, or every rule disabled). Configure a lifecycle management policy to tier or expire aging blobs and control cost/performance tradeoffs. An account whose policy could not be read is not listed; accounts that cannot have a policy (general-purpose v1 and file-only accounts) are not asked."
     manual: false
 

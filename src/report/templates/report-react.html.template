@@ -607,12 +607,19 @@ function registerTable(fs, gopage){
   }).join('');
   return '<div class="twrap"><table><tr><th>Check</th><th>What was evaluated in this tenant</th><th>Severity</th><th>Result</th><th class="num">Evidence</th></tr>'+rows+'</table></div>';
 }
+/* Issue #104: a check is Not assessed because the data behind it was only partly read -- say which dataset and how many
+   scopes failed, in the words the collector wrote (counts and dataset names only). */
+function notAssessedWhy(f){
+  if(f.status!=='NotAssessed' || !f.notAssessedReason) return '';
+  var lead = f.notAssessedCause==='Partial' ? 'Data partly read: ' : f.notAssessedCause==='NoData' ? 'Nothing to assess: ' : 'Not collected: ';
+  return '<div class="q"><b>Why it was not assessed.</b> '+lead+esc(f.notAssessedReason)+'</div>';
+}
 function manualAgenda(fs){
   var ms = fs.filter(function(f){ return (f.status!=='Pass' && f.status!=='Fail') || f.source==='Answer'; });
   if(!ms.length) return '';
   var questions = ms.filter(function(f){ return f.manual; }).length;
   var rows = ms.map(function(f){
-    return '<tr><td class="mono">'+esc(shortId(f.id))+'</td><td><b>'+esc(f.title)+'</b>'+answerSourceBadge(f)+'<div class="q">'+esc(f.remediation)+'</div>'+answerControl(f)+'</td><td>'+statusPill(f.status)+'</td><td>'+sevPill(f.severity)+'</td><td><a href="'+esc(betterLearnUrl(f))+'" rel="noopener">Learn →</a></td></tr>';
+    return '<tr><td class="mono">'+esc(shortId(f.id))+'</td><td><b>'+esc(f.title)+'</b>'+answerSourceBadge(f)+notAssessedWhy(f)+'<div class="q">'+esc(f.remediation)+'</div>'+answerControl(f)+'</td><td>'+statusPill(f.status)+'</td><td>'+sevPill(f.severity)+'</td><td><a href="'+esc(betterLearnUrl(f))+'" rel="noopener">Learn →</a></td></tr>';
   }).join('');
   var help = questions ? '<p class="small ans-help">'+questions+' of these '+(questions===1?'is a question':'are questions')+' only a person can answer. Choose Yes, Partial, No or N/A, then <a href="#" class="ans-download">download answers</a> (<span class="ans-count">'+answerCount()+'</span> answered) and run again with <span class="mono">-AssessmentAnswers assessment-answers.json</span>. Add <span class="mono">-FromCollect</span> with this run\'s collect.json to re-score without scanning again.</p>' : '';
   return '<div class="eyebrow">Review and availability agenda — '+ms.length+' item'+(ms.length===1?'':'s')+'</div>'+help+'<div class="twrap"><table><tr><th>Check</th><th>Question or collection issue</th><th>Status</th><th>Severity</th><th></th></tr>'+rows+'</table></div>';
@@ -982,7 +989,25 @@ function pageInventory(){
     '<div class="twrap"><table><tr><th>Subscription</th><th>Id</th><th>State</th></tr>'+subRows+'</table></div>';
 
   var collectionHealth=safeArr(meta.collectionHealth).concat(safeArr(discovery.CollectionHealth||discovery.collectionHealth));
-  var healthRows=collectionHealth.filter(Boolean).map(function(h){return '<tr><td>'+esc(h.Dataset||h.Collector||h.Name||h.dataset||'Collection')+'</td><td>'+esc(h.Status||h.status||'Unknown')+'</td><td>'+esc(h.Reason||h.Message||h.Error||h.reason||'See retained collection logs')+'</td></tr>';}).join('');
+  /* Issue #104: a dataset can be read in part. Its row carries how many scopes (parents, subscriptions, queries) were
+     asked, answered and failed, and the checks that depend on it read Not assessed -- counted below. */
+  var scopedHealth=collectionHealth.filter(function(h){ return h && (h.ScopesAsked!=null || h.scopesAsked!=null); });
+  var partialHealth=collectionHealth.filter(function(h){ return h && String(h.Status||h.status)==='Partial'; });
+  var healthRows=collectionHealth.filter(Boolean).map(function(h){
+    var asked=(h.ScopesAsked!=null?h.ScopesAsked:h.scopesAsked), answered=(h.ScopesAnswered!=null?h.ScopesAnswered:h.scopesAnswered);
+    var scopes = asked!=null ? n(answered||0)+' of '+n(asked)+' answered' : '';
+    return '<tr><td>'+esc(h.Dataset||h.Collector||h.Name||h.dataset||'Collection')+'</td><td>'+esc(h.Status||h.status||'Unknown')+'</td>'+(scopedHealth.length?'<td class="small">'+esc(scopes)+'</td>':'')+'<td>'+esc(h.Reason||h.Message||h.Error||h.reason||'See retained collection logs')+'</td></tr>';
+  }).join('');
+  var heldBack = allFindings.filter(function(f){ return f.status==='NotAssessed' && f.notAssessedCause==='Partial' && f.notAssessedReason; });
+  var heldBackByReason = {};
+  heldBack.forEach(function(f){ heldBackByReason[f.notAssessedReason] = (heldBackByReason[f.notAssessedReason]||0)+1; });
+  var heldBackRows = Object.keys(heldBackByReason).sort(function(a,b){ return heldBackByReason[b]-heldBackByReason[a]; }).map(function(k){
+    return '<tr><td class="num">'+n(heldBackByReason[k])+'</td><td>'+esc(k)+'</td></tr>';
+  }).join('');
+  var partialNote = (partialHealth.length || heldBack.length)
+    ? '<div class="about"><b>'+n(partialHealth.length)+' dataset'+(partialHealth.length===1?' was':'s were')+' read in part.</b> A check never passes or fails on data that was only partly read: '+n(heldBack.length)+' check'+(heldBack.length===1?' reads':'s read')+' <b>Not assessed</b> for that reason, each with the dataset and the number of scopes that did not answer. A violation found in the part that WAS read is still reported as not met.</div>'
+      + (heldBackRows ? '<div class="twrap"><table><tr><th class="num">Checks</th><th>Held back because</th></tr>'+heldBackRows+'</table></div>' : '')
+    : '';
   var discoverySummary = discovery.Summary || discovery.summary || {};
   var discoveryResources = safeArr(discovery.Resources || discovery.resources);
   var discoveryRelationships = safeArr(discovery.Relationships || discovery.relationships);
@@ -1009,7 +1034,7 @@ function pageInventory(){
     return '<tr><td class="mono small">'+esc(r.SourceId||r.sourceId)+'</td><td>'+esc(r.RelationshipType||r.relationshipType)+'</td><td class="mono small">'+esc(r.TargetId||r.targetId)+'</td><td class="mono small">'+esc(r.PropertyPath||r.propertyPath)+'</td></tr>';
   }).join('');
   var discoveryPane = '<h2>Discovery completeness</h2>'+
-    (healthRows?'<h3>Collection health</h3><div class="twrap"><table><tr><th>Dataset</th><th>Status</th><th>Detail</th></tr>'+healthRows+'</table></div>':'<p class="lede small">No collection-health records were supplied; coverage is not independently established.</p>')+
+    (healthRows?'<h3>Collection health</h3>'+partialNote+'<div class="twrap"><table><tr><th>Dataset</th><th>Status</th>'+(scopedHealth.length?'<th>Scopes</th>':'')+'<th>Detail</th></tr>'+healthRows+'</table></div>':'<p class="lede small">No collection-health records were supplied; coverage is not independently established.</p>')+
     '<div class="about"><b>Every discovered resource has a visible record.</b> Specialized detail, generic Resource Graph properties, provider enrichment, exposure evidence, relationship evidence, and permission failures are kept together so missing detail cannot look like an absent resource.</div>'+
     '<div class="kpis"><div class="kpi"><div class="l">Resources</div><div class="v">'+n(discoverySummary.Resources||discoverySummary.resources||discoveryResources.length)+'</div><div class="f">unique discovered identities</div></div>'+
     '<div class="kpi"><div class="l">Detailed</div><div class="v">'+n(discoverySummary.Detailed||discoverySummary.detailed||0)+'</div><div class="f">specialized collector available</div></div>'+
@@ -2525,7 +2550,7 @@ function csvQuote(v){
   return '"'+s.replace(/"/g,'""')+'"';
 }
 function csvFindingsRows(rows){
-  var cols = ['id','title','assessment','area','severity','status','source','answer','answerNote','weight','remediation','learnUrl','evidenceCount'];
+  var cols = ['id','title','assessment','area','severity','status','source','answer','answerNote','weight','remediation','learnUrl','evidenceCount','notAssessedReason'];
   var lines = [cols.join(',')];
   rows.forEach(function(f){
     lines.push(cols.map(function(c){ return csvQuote(c==='id'?shortId(f.id):c==='learnUrl'?betterLearnUrl(f):f[c]); }).join(','));
@@ -2537,7 +2562,7 @@ function buildCsvFindings(){ return csvFindingsRows(allFindings); }
 // export menu's "Findings CSV" downloads just that register when a reader is deep in one
 // assessment — mirrors the old per-assessment CSV filter, adapted to the v6 page model.
 function buildCsvFindingsForCurrentAssessment(){
-  var cols = ['id','title','assessment','area','severity','status','source','answer','answerNote','weight','remediation','learnUrl','evidenceCount'];
+  var cols = ['id','title','assessment','area','severity','status','source','answer','answerNote','weight','remediation','learnUrl','evidenceCount','notAssessedReason'];
   var page = document.body.getAttribute('data-page') || '';
   if(page.indexOf('a-')!==0) return null;
   var rows = allFindings.filter(function(f){ return ('a-'+f.slug)===page; });

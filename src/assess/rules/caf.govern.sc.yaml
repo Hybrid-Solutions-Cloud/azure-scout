@@ -62,7 +62,7 @@ rules:
     # Gated on the plan data itself: when no plan row was collected at all (sweep failed, or the
     # Security category was not requested) the answer is "not assessed", never a Fail.
     query: "$.security.defenderPlans[?(@.properties.pricingTier == 'Standard')]"
-    assert: { type: exists, gate: "$.security.defenderPlans[*]" }
+    assert: { type: exists, gate: "$.security.defenderPlans[*]", completeGate: "$.security.defenderPlansComplete" }
     remediation: "Enable the Defender for Cloud plans that match the workloads you run (Servers, Storage, Databases, Containers, Key Vault, App Service) and route the resulting alerts to the team that owns security."
     manual: false
 

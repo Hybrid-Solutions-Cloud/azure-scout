@@ -17,7 +17,7 @@ rules:
     title: "Microsoft Defender for Cloud enabled"
     severity: high
     query: "$.security.defenderPlans[?(@.properties.pricingTier == 'Standard')]"
-    assert: { type: exists }
+    assert: { type: exists, completeGate: "$.security.defenderPlansComplete" }
     remediation: "Enable Defender for Cloud enhanced plans on production subscriptions."
     manual: false
 

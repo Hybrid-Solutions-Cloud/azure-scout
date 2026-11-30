@@ -78,7 +78,7 @@ rules:
     # no size reads null and is not flagged. Gated on the Measured flag: if the cluster list could not
     # be read the rule is NotAssessed, never a Pass.
     query: "$.domains.avs.clusters[?(@.belowMinimumHosts == true)]"
-    assert: { type: countEquals, value: 0, gate: "$.domains.avs.clustersMeasured" }
+    assert: { type: countEquals, value: 0, gate: "$.domains.avs.clustersMeasured", completeGate: "$.domains.avs.clustersComplete" }
     remediation: "WAF-AVS-RE-05. Each listed cluster has fewer hosts than its private cloud's availability configuration needs: 3 for a standard cluster (the Azure-wide floor), 6 for a stretched (DualZone) private cloud -- three hosts in each availability zone, scaled in pairs. Scale the cluster out; below its minimum it is not a supported configuration and, for a stretched cloud, falls outside the 99.99 percent availability commitment. The check covers every cluster of every private cloud, not only the management cluster."
     manual: false
   - id: WAF-AVS-RE-06
@@ -188,7 +188,7 @@ rules:
     # "has a setting", not "to which destination" or "with which NSX firewall rules logging" -- those stay
     # for the reviewer, and the remediation says so.
     query: "$.opsPosture.diagnosticCoverage[?(@.type == 'microsoft.avs/privateclouds' && @.coveragePct < 100)]"
-    assert: { type: countEquals, value: 0, gate: "$.opsPosture.diagnosticCoverage[?(@.type == 'microsoft.avs/privateclouds')]" }
+    assert: { type: countEquals, value: 0, gate: "$.opsPosture.diagnosticCoverage[?(@.type == 'microsoft.avs/privateclouds')]", completeGate: "$.opsPosture.diagnosticCoverage[?(@.type == 'microsoft.avs/privateclouds' && @.complete == true)]" }
     remediation: "WAF-AVS-SEC-07. Not every private cloud streams its VMware syslog (vCenter, ESXi, NSX firewall and edge logs) to a destination: the coverage row lists how many have no diagnostic setting. Add a diagnostic setting with the vmwaresyslog category to a Log Analytics workspace or Microsoft Sentinel workspace (the built-in policy that deploys it to every private cloud enforces this at scale). Having a setting does not prove NSX distributed and gateway firewall rules have logging switched on, or that the destination is the SIEM your security team watches -- confirm both directly."
     manual: false
   - id: WAF-AVS-SEC-08

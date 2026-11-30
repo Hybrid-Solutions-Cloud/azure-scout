@@ -186,7 +186,7 @@ rules:
     title: "WAF-AISEARCH-SE-10. Diagnostic logging is on and alerts watch for anomalous activity"
     severity: medium
     query: "$.opsPosture.diagnosticCoverage[?(@.type == 'microsoft.search/searchservices' && @.coveragePct < 100)]"
-    assert: { type: countEquals, value: 0, gate: "$.opsPosture.diagnosticCoverage[?(@.type == 'microsoft.search/searchservices')]" }
+    assert: { type: countEquals, value: 0, gate: "$.opsPosture.diagnosticCoverage[?(@.type == 'microsoft.search/searchservices')]", completeGate: "$.opsPosture.diagnosticCoverage[?(@.type == 'microsoft.search/searchservices' && @.complete == true)]" }
     remediation: "WAF-AISEARCH-SE-10. Some search services have no diagnostic setting. Send diagnostic logs to Azure Monitor and alert on query spikes and failed authentication. Only the presence of a diagnostic setting is read; the alert rules are not tied to a service, so confirm those by hand."
     manual: false
   # ipRuleCount is a COUNT of networkRuleSet.ipRules (null when there is no rule set); services with public access on and no rule are findings [SEC]

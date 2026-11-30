@@ -58,7 +58,7 @@ rules:
     # scores the 7-day floor the Azure Storage data-protection guidance recommends; a longer organisational
     # minimum is the same fix with a bigger number. Gated on the Measured flag.
     query: "$.domains.storage.blobServiceProperties[?(@.deleteRetentionEnabled == false || @.deleteRetentionDays < 7)]"
-    assert: { type: countEquals, value: 0, gate: "$.domains.storage.blobServicePropertiesMeasured" }
+    assert: { type: countEquals, value: 0, gate: "$.domains.storage.blobServicePropertiesMeasured", completeGate: "$.domains.storage.blobServicePropertiesComplete" }
     remediation: "The storage accounts listed have blob soft delete off or a retention of fewer than 7 days. Turn soft delete on and set the retention to at least 7 days, or to your organisation's minimum recovery window if that is longer (commonly 7-30 days)."
     manual: false
 

@@ -154,7 +154,7 @@ rules:
     # plans live inside vCenter and SRM. A private cloud whose add-on list could not be read has no row
     # and is not flagged; the rule is gated on the Measured flag, so an unread estate is NotAssessed.
     query: "$.domains.avs.addons[?(@.srmEnabled == false)]"
-    assert: { type: countEquals, value: 0, gate: "$.domains.avs.addonsMeasured" }
+    assert: { type: countEquals, value: 0, gate: "$.domains.avs.addonsMeasured", completeGate: "$.domains.avs.addonsComplete" }
     remediation: "AVS-E2. Each listed private cloud has no Site Recovery Manager add-on provisioned (VMware SRM, distinct from Azure Site Recovery). Enable the SRM add-on, with its vSphere Replication add-on, on the private cloud and its recovery site. This confirms the add-on only -- that SRM is configured between the primary and secondary sites (pairing, protection groups, recovery plans, a tested failover) is configured and exercised inside vCenter and SRM, so confirm it there. If another disaster-recovery product protects these VMs, record that decision instead."
     manual: false
 

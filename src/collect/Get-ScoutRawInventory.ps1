@@ -1419,6 +1419,28 @@ function Get-ScoutRawInventory {
             }
             $collectedApiResources = @(Get-ScoutApiResources @apiArgs)
 
+            # Issue #104. Every field the sweep asked about becomes one source operation (Dataset = the
+            # field name, ParentId = the subscription), so ConvertFrom-ScoutInventory can say whether EVERY
+            # subscription answered. A field that is $null is "the call failed" OR "this subscription has
+            # none", and only FieldStatus can tell them apart.
+            foreach ($sweepResult in @($collectedApiResources)) {
+                if ($null -eq $sweepResult -or -not $sweepResult.PSObject.Properties['FieldStatus'] -or
+                    -not $sweepResult.PSObject.Properties['Subscription']) { continue }
+                foreach ($fieldState in @($sweepResult.FieldStatus.PSObject.Properties)) {
+                    $fieldValue = if ($sweepResult.PSObject.Properties[$fieldState.Name]) { $sweepResult.($fieldState.Name) } else { $null }
+                    $fieldCount = @($fieldValue | Where-Object { $null -ne $_ }).Count
+                    $sourceOperations.Add([pscustomobject]@{
+                            Source     = 'Azure Resource Manager'
+                            Dataset    = [string]$fieldState.Name
+                            ParentId   = "/subscriptions/$([string]$sweepResult.Subscription)"
+                            Operation  = 'GET'
+                            Status     = if ([string]$fieldState.Value -ne 'Answered') { 'Failed' } elseif ($fieldCount -gt 0) { 'Success' } else { 'Empty' }
+                            Count      = $fieldCount
+                            Reason     = if ([string]$fieldState.Value -ne 'Answered') { 'The per-subscription ARM REST read did not answer.' } else { $null }
+                        })
+                }
+            }
+
             # Issue #102 -- the Advisor score rows, appended the same way the inventory orchestration
             # appends them (`$Resources += ... 'AdvisorScore'`), so ConvertFrom-ScoutInventory shapes
             # `management.advisorScores` from the same rows in both modes. Read element-wise: a
@@ -1558,6 +1580,20 @@ function Get-ScoutRawInventory {
             $governanceArgs = @{ Subscriptions = $subscriptionEnvelopes }
             if ($ManagementGroupId) { $governanceArgs.ManagementGroupId = $ManagementGroupId }
             $governance = Get-ScoutGovernanceDataset @governanceArgs
+
+            # Issue #104: a dataset read for only some of its scopes is Partial in collection health (counts only),
+            # which also makes the run Partial -- the same as a billing read that was denied.
+            if ($governance.PSObject.Properties['completeness']) {
+                foreach ($governanceRecord in @($governance.completeness)) {
+                    if ($null -eq $governanceRecord -or $governanceRecord.Available -or $governanceRecord.Asked -le 0) { continue }
+                    $collectionHealth.Add([pscustomobject]@{
+                            Dataset = [string]$governanceRecord.Label; Source = 'Data completeness'; Operation = 'Read every scope'
+                            Status = 'Partial'; Reason = [string]$governanceRecord.Reason
+                            ScopesAsked = $governanceRecord.Asked; ScopesAnswered = $governanceRecord.Answered; ScopesFailed = $governanceRecord.Failed
+                            ResourceTypes = @(); Collectors = @()
+                        })
+                }
+            }
 
             foreach ($row in @(ConvertTo-ScoutGovernanceResource -Governance $governance -Subscriptions $subscriptionEnvelopes)) {
                 if ($null -ne $row) { $resources.Add($row) }

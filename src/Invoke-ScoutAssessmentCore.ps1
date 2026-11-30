@@ -654,7 +654,9 @@ function Invoke-ScoutAssessmentCore {
             # otherwise two runs would share an id and each would overwrite the other's record.
             $driftHistoryPath = if ($HistoryPath) { $HistoryPath } else { Join-Path $OutputPath '.scout-history' }
             $driftRunId = if ($HistoryPath) { '{0}/{1}' -f (Split-Path (Split-Path $runPath -Parent) -Leaf), $runId } else { $runId }
-            $drift = Get-ScoutDrift -Findings $scored -HistoryPath $driftHistoryPath -RunId $driftRunId
+            # -ScopeId: the history folder is shared by every run under the base folder, and two tenants can be scanned
+            # into one base folder. Drift compares a run with the previous run of the SAME tenant (issue #104).
+            $drift = Get-ScoutDrift -Findings $scored -HistoryPath $driftHistoryPath -RunId $driftRunId -ScopeId $TenantID
         }
         catch {
             Write-Warning "Invoke-ScoutAssessmentCore: drift tracking skipped: $($_.Exception.Message)"

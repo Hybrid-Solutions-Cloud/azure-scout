@@ -36,7 +36,16 @@ BeforeAll {
     function Get-ScoutDefenderPlanSweep { param([Parameter(ValueFromRemainingArguments)] $Rest) $null = $Rest; return @() }
     function Get-ScoutExternalIdentitiesPolicy { param([Parameter(ValueFromRemainingArguments)] $Rest) $null = $Rest; return [pscustomobject]@{ Collected = $false } }
     function Get-ScoutConditionalAccessPosture { param([Parameter(ValueFromRemainingArguments)] $Rest) $null = $Rest; return [pscustomobject]@{ Collected = $false; Reason = 'stub'; baselineAssessable = $false; namedLocationsCollected = $false; policies = @(); namedLocations = @(); securityDefaultsCoverage = @() } }
-    function Get-ScoutArmChildResource { param([Parameter(ValueFromRemainingArguments)] $Rest) $null = $Rest; return @() }
+    function Get-ScoutArmChildResource {
+        param([object[]] $Resources, [string[]] $Dataset, [System.Collections.IList] $CollectionHealth, [System.Collections.IList] $SourceOperations, [Parameter(ValueFromRemainingArguments)] $Rest)
+        $null = $Resources, $Dataset, $CollectionHealth, $Rest
+        # Issue #104: one parent answered and one failed, in both modes.
+        if ($null -ne $SourceOperations) {
+            [void]$SourceOperations.Add([pscustomobject]@{ Dataset = 'SqlDatabaseTde'; ParentId = '/subscriptions/aaa/db/one'; Uri = '/subscriptions/aaa/db/one/x'; Status = 'Success'; Count = 1 })
+            [void]$SourceOperations.Add([pscustomobject]@{ Dataset = 'SqlDatabaseTde'; ParentId = '/subscriptions/aaa/db/two'; Uri = '/subscriptions/aaa/db/two/x'; Status = 'Failed'; Count = 0 })
+        }
+        return @()
+    }
     function Get-ScoutTenantWideResource { param([Parameter(ValueFromRemainingArguments)] $Rest) $null = $Rest; return @() }
     function Get-ScoutOperationalCollectorEnrichment { param([Parameter(ValueFromRemainingArguments)] $Rest) $null = $Rest; return @() }
     function Get-ScoutSubscriptionSecurityPolicySweep { param([Parameter(ValueFromRemainingArguments)] $Rest) $null = $Rest; return @() }
@@ -50,6 +59,11 @@ BeforeAll {
         $null = $Rest
         [pscustomobject]@{
             roleAssignments = @(); roleDefinitions = @(); policyAssignments = @(); budgets = @(); resourceLocks = @()
+            roleAssignmentsAvailable = $true; roleAssignmentsReason = $null
+            policyAssignmentsAvailable = $true; policyAssignmentsReason = $null
+            budgetsAvailable = $false; budgetsReason = 'Budgets was read for 1 of 2 subscription(s); 1 did not answer (HTTP 403). Checks that need the whole set read Not assessed.'
+            resourceLocksAvailable = $true; resourceLocksReason = $null
+            completeness = @([pscustomobject]@{ Label = 'Budgets'; Asked = 2; Answered = 1; Failed = 1; Available = $false; Reason = 'Budgets was read for 1 of 2 subscription(s); 1 did not answer (HTTP 403). Checks that need the whole set read Not assessed.' })
             pimEligibility = @(); pimEligibilityAvailable = $true; pimEligibilityReason = $null
             roleAssignmentSchedules = @(); roleAssignmentSchedulesMeasured = $true; roleAssignmentSchedulesReason = $null
             privilegedAccessMeasured = $true
@@ -331,6 +345,22 @@ Describe 'Collect parity -- assessment-only and combined produce the same collec
         It 'collects Lighthouse delegations (managedservicesresources) in assessment-only' {
             @($script:AssessmentOnly.management.lighthouseDelegations).Count | Should -Be 1
             @($script:Combined.management.lighthouseDelegations).Count | Should -Be 1
+        }
+    }
+
+    Context 'completeness flags (issue #104)' {
+        It 'carries the same verdict in both modes: a partly read sweep and a partly read governance dataset' {
+            foreach ($collect in $script:AssessmentOnly, $script:Combined) {
+                $collect.domains.databases.sqlTdeMeasured | Should -BeTrue
+                $collect.domains.databases.sqlTdeComplete | Should -BeFalse
+                $collect.domains.databases.sqlTdeReason | Should -Match '1 of 2 parent'
+                $collect.governance.budgetsAvailable | Should -BeFalse
+                $collect.governance.budgetsReason | Should -Match '1 of 2 subscription'
+                $collect.governance.policyAssignmentsAvailable | Should -BeTrue
+                $collect.governance.governanceRead | Should -BeTrue
+                @($collect._meta.collectionHealth | Where-Object { $_.Status -eq 'Partial' -and $_.Dataset -eq 'SqlDatabaseTde' }).Count | Should -Be 1
+                @($collect._meta.collectionHealth | Where-Object { $_.Status -eq 'Partial' -and $_.Dataset -eq 'Budgets' }).Count | Should -Be 1
+            }
         }
     }
 

@@ -1,5 +1,16 @@
 # Handoff
 
+## Session 2026-11-30 — completeness flags committed (#104); local cleanup
+
+The uncommitted completeness-flags work (#104) on `fix/completeness-flags` was committed and pushed as-is: every
+dataset now says whether ALL of its reads answered (`…Complete` / `…Available` + `…Reason`), rules declare
+`completeGate`, failed typed ARG queries land in `_meta.failedQueries`, partial datasets get a Partial
+collection-health row; documented in docs/assessment/assessment.md. No version bump, no release, not live-tested.
+Removed two leftover test fixtures (src/assess/rules/zzz-ab6817-fixture-*.yaml, recreated by
+FrameworkCurrency.Tests). Local cleanup per operator: dropped four stashes (Aug-Sep 2026, all older than main),
+deleted eight local branches already merged into main, fast-forwarded local main. gh CLI is not signed in on this VM.
+Next: bump version and release (three-mode test on one tenant), then #106-#108.
+
 ## Session 2026-11-26 (continued) — three-mode release test; assessment-only parity (3.18.21)
 
 Tracking moved to GitHub Issues (PR #101; standard in pmo/work-item-standard.md; commits reference #issue; no project

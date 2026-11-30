@@ -165,7 +165,7 @@ rules:
     title: "Target subscriptions sit under a management group hierarchy"
     severity: medium
     query: "$.governance.managementGroups[*]"
-    assert: { type: countGreaterThan, value: 0 }
+    assert: { type: countGreaterThan, value: 0, gate: "$.governance.managementGroupsAvailable" }
     remediation: "SMART-D2. No management group was returned. Either the hierarchy does not exist -- migrate workloads into a landing zone that has one -- or the identity running Scout lacks Management Group Reader, in which case this rule cannot answer and the grant should be added. Source: CAF plan/migration-adoption-plan and migrate/prepare-workloads-cloud#deploy-all-workload-resources."
     manual: false
   - id: SMART-D3
@@ -195,7 +195,7 @@ rules:
     title: "Migrated servers land under Defender for Cloud coverage"
     severity: high
     query: "$.security.defenderPlans[?(@.properties.pricingTier == 'Standard')]"
-    assert: { type: exists }
+    assert: { type: exists, completeGate: "$.security.defenderPlansComplete" }
     remediation: "SMART-E1. No Defender for Cloud plan is on the Standard tier. Enable the plans that cover the workload types migrating (at least Defender for Servers) so arriving workloads are protected, and replace host-based antivirus with it. Source: CAF migrate/prepare-workloads-cloud#resolve-compatibility-issues and migrate/optimize-workloads-after-migration."
     manual: false
   - id: SMART-E2

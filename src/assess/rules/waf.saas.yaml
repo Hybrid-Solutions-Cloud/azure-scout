@@ -123,7 +123,7 @@ rules:
     title: "SAAS-GV-04. Defender for Cloud assesses compliance against a security baseline (Defender CSPM)"
     severity: high
     query: "$.security.defenderPlans[?(@.name == 'CloudPosture' && @.properties.pricingTier != 'Standard')]"
-    assert: { type: countEquals, value: 0, gate: "$.security.defenderPlans[?(@.name == 'CloudPosture')]" }
+    assert: { type: countEquals, value: 0, gate: "$.security.defenderPlans[?(@.name == 'CloudPosture')]", completeGate: "$.security.defenderPlansComplete" }
     remediation: "SAAS-GV-04. Defender CSPM is not on the Standard tier in the subscriptions listed. Enable it so configuration is assessed continuously against the Microsoft cloud security benchmark or the standards customers require."
     manual: false
   - id: SAAS-GV-05

@@ -35,7 +35,7 @@ rules:
     # account never enabled reads false. Soft delete OR versioning passes, so only an account with BOTH off is a
     # finding. Gated on the Measured flag so a run that never read the blob service is Not assessed.
     query: "$.domains.storage.blobServiceProperties[?(@.deleteRetentionEnabled == false && @.versioningEnabled == false)]"
-    assert: { type: countEquals, value: 0, gate: "$.domains.storage.blobServicePropertiesMeasured" }
+    assert: { type: countEquals, value: 0, gate: "$.domains.storage.blobServicePropertiesMeasured", completeGate: "$.domains.storage.blobServicePropertiesComplete" }
     remediation: "The storage accounts listed have neither blob soft delete (deleteRetentionPolicy) nor blob versioning (isVersioningEnabled), so an accidental or malicious delete or overwrite cannot be recovered. Enable soft delete and/or versioning. Accounts with a hierarchical namespace (Data Lake Storage) do not support versioning; use soft delete there."
     manual: false
   - id: CAF-STO-05

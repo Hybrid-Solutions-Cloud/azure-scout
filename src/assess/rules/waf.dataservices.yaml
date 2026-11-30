@@ -52,7 +52,7 @@ rules:
     title: "WAF-DATA-SQL-02. Active geo-replication or failover groups protect against a regional failure"
     severity: high
     query: "$.domains.databases.sqlFailoverGroups[?(@.failoverGroupCount < 1)]"
-    assert: { type: countEquals, value: 0, gate: "$.domains.databases.sqlFailoverGroupsMeasured" }
+    assert: { type: countEquals, value: 0, gate: "$.domains.databases.sqlFailoverGroupsMeasured", completeGate: "$.domains.databases.sqlFailoverGroupsComplete" }
     remediation: "WAF-DATA-SQL-02. The servers listed have no failover group. Use failover groups for automatic failover with unchanged listener endpoints, or active geo-replication for a readable secondary. Active geo-replication links are not collected, so a server that protects its databases with links alone is a finding to record as an exception rather than a gap."
     manual: false
   # backup policy is a child resource, not collected [SQL-RE-R]
@@ -137,7 +137,7 @@ rules:
     title: "WAF-DATA-SQL-11. Auditing is on with immutable storage, and sensitive data is protected with Always Encrypted or ledger"
     severity: medium
     query: "$.domains.databases.sqlServerAuditing[?(@.auditingState != 'Enabled')]"
-    assert: { type: countEquals, value: 0, gate: "$.domains.databases.sqlServerAuditingMeasured" }
+    assert: { type: countEquals, value: 0, gate: "$.domains.databases.sqlServerAuditingMeasured", completeGate: "$.domains.databases.sqlServerAuditingComplete" }
     remediation: "WAF-DATA-SQL-11. Auditing is not enabled on the servers listed. Track events with SQL auditing, to immutable storage where evidence must not be altered. Only the auditing state is read: whether the audit target is immutable, and whether Always Encrypted (with enclaves) or ledger tables protect sensitive data, are not collected, so confirm those by hand."
     manual: false
 
@@ -173,7 +173,7 @@ rules:
     title: "WAF-DATA-SQL-15. SQL databases send diagnostics to Log Analytics"
     severity: low
     query: "$.opsPosture.diagnosticCoverage[?(@.type == 'microsoft.sql/servers/databases' && @.coveragePct < 100)]"
-    assert: { type: countEquals, value: 0, gate: "$.opsPosture.diagnosticCoverage[?(@.type == 'microsoft.sql/servers/databases')]" }
+    assert: { type: countEquals, value: 0, gate: "$.opsPosture.diagnosticCoverage[?(@.type == 'microsoft.sql/servers/databases')]", completeGate: "$.opsPosture.diagnosticCoverage[?(@.type == 'microsoft.sql/servers/databases' && @.complete == true)]" }
     remediation: "WAF-DATA-SQL-15. Some databases have no diagnostic setting. Monitor with diagnostic settings and database watcher to detect reliability incidents."
     manual: false
   # practice, not ARM [SQL-OE-R]
@@ -277,7 +277,7 @@ rules:
     title: "WAF-DATA-MI-08. Server and operator auditing go to blob storage and Azure Monitor logs"
     severity: medium
     query: "$.opsPosture.diagnosticCoverage[?(@.type == 'microsoft.sql/managedinstances' && @.coveragePct < 100)]"
-    assert: { type: countEquals, value: 0, gate: "$.opsPosture.diagnosticCoverage[?(@.type == 'microsoft.sql/managedinstances')]" }
+    assert: { type: countEquals, value: 0, gate: "$.opsPosture.diagnosticCoverage[?(@.type == 'microsoft.sql/managedinstances')]", completeGate: "$.opsPosture.diagnosticCoverage[?(@.type == 'microsoft.sql/managedinstances' && @.complete == true)]" }
     remediation: "WAF-DATA-MI-08. Some managed instances have no diagnostic setting, so their audit events do not reach Azure Monitor logs. Configure dual-destination auditing (Azure Monitor logs plus blob storage with immutability) and a separate operator audit. Only the presence of a diagnostic setting is read; the blob target, immutability and operator audit are not collected, so confirm those by hand."
     manual: false
 
@@ -398,7 +398,7 @@ rules:
     title: "WAF-DATA-COS-10. Cosmos DB accounts send control-plane logs and metrics to Log Analytics"
     severity: medium
     query: "$.opsPosture.diagnosticCoverage[?(@.type == 'microsoft.documentdb/databaseaccounts' && @.coveragePct < 100)]"
-    assert: { type: countEquals, value: 0, gate: "$.opsPosture.diagnosticCoverage[?(@.type == 'microsoft.documentdb/databaseaccounts')]" }
+    assert: { type: countEquals, value: 0, gate: "$.opsPosture.diagnosticCoverage[?(@.type == 'microsoft.documentdb/databaseaccounts')]", completeGate: "$.opsPosture.diagnosticCoverage[?(@.type == 'microsoft.documentdb/databaseaccounts' && @.complete == true)]" }
     remediation: "WAF-DATA-COS-10. Some Cosmos DB accounts have no diagnostic setting. Audit control-plane logs to detect unauthorised changes and monitor data-plane metrics."
     manual: false
   # cmkEnabled is true when a Key Vault key uri is set (the uri itself is not projected); CMK is requirement-driven, so the item is manual and the evidence is the accounts NOT on a customer-managed key [COS-SE-C]
@@ -532,7 +532,7 @@ rules:
     title: "WAF-DATA-PG-08. PostgreSQL servers send diagnostics to Log Analytics"
     severity: low
     query: "$.opsPosture.diagnosticCoverage[?(@.type == 'microsoft.dbforpostgresql/flexibleservers' && @.coveragePct < 100)]"
-    assert: { type: countEquals, value: 0, gate: "$.opsPosture.diagnosticCoverage[?(@.type == 'microsoft.dbforpostgresql/flexibleservers')]" }
+    assert: { type: countEquals, value: 0, gate: "$.opsPosture.diagnosticCoverage[?(@.type == 'microsoft.dbforpostgresql/flexibleservers')]", completeGate: "$.opsPosture.diagnosticCoverage[?(@.type == 'microsoft.dbforpostgresql/flexibleservers' && @.complete == true)]" }
     remediation: "WAF-DATA-PG-08. Some servers have no diagnostic setting. Collect logs and metrics to detect problems early."
     manual: false
   # customMaintenanceWindow (AB#9300, depth wiring): Enabled when the owner chose the patching window, Disabled when the platform picks it. A server whose
@@ -604,7 +604,7 @@ rules:
     title: "WAF-DATA-MYS-06. MySQL servers send diagnostic and audit logs to Log Analytics"
     severity: medium
     query: "$.opsPosture.diagnosticCoverage[?(@.type == 'microsoft.dbformysql/flexibleservers' && @.coveragePct < 100)]"
-    assert: { type: countEquals, value: 0, gate: "$.opsPosture.diagnosticCoverage[?(@.type == 'microsoft.dbformysql/flexibleservers')]" }
+    assert: { type: countEquals, value: 0, gate: "$.opsPosture.diagnosticCoverage[?(@.type == 'microsoft.dbformysql/flexibleservers')]", completeGate: "$.opsPosture.diagnosticCoverage[?(@.type == 'microsoft.dbformysql/flexibleservers' && @.complete == true)]" }
     remediation: "WAF-DATA-MYS-06. Some servers have no diagnostic setting. Set audit_log_enabled, route MySqlAuditLogs to Log Analytics and alert on unusual connection patterns."
     manual: false
 
@@ -709,7 +709,7 @@ rules:
     title: "WAF-DATA-RED-08. ConnectionEvents diagnostics and activity logs are collected"
     severity: medium
     query: "$.opsPosture.diagnosticCoverage[?(@.type =~ /^microsoft[.]cache.redis/ && @.coveragePct < 100)]"
-    assert: { type: countEquals, value: 0, gate: "$.opsPosture.diagnosticCoverage[?(@.type =~ /^microsoft[.]cache.redis/)]" }
+    assert: { type: countEquals, value: 0, gate: "$.opsPosture.diagnosticCoverage[?(@.type =~ /^microsoft[.]cache.redis/)]", completeGate: "$.opsPosture.diagnosticCoverage[?(@.type =~ /^microsoft[.]cache.redis/ && @.complete == true)]" }
     remediation: "WAF-DATA-RED-08. Some Redis caches have no diagnostic setting. Enable ConnectionEvents on each instance and collect activity and sign-in logs. Only the presence of a diagnostic setting is read; the log categories it carries and the activity and sign-in logs are not collected, so confirm those by hand."
     manual: false
 
@@ -920,7 +920,7 @@ rules:
     title: "WAF-DATA-BLOB-10. Soft delete, versioning and point-in-time restore are enabled"
     severity: medium
     query: "$.domains.storage.blobServiceProperties[?(@.deleteRetentionEnabled == false || @.containerDeleteRetentionEnabled == false || @.versioningEnabled == false || @.pointInTimeRestoreEnabled == false)]"
-    assert: { type: countEquals, value: 0, gate: "$.domains.storage.blobServicePropertiesMeasured" }
+    assert: { type: countEquals, value: 0, gate: "$.domains.storage.blobServicePropertiesMeasured", completeGate: "$.domains.storage.blobServicePropertiesComplete" }
     remediation: "WAF-DATA-BLOB-10. The accounts listed lack blob soft delete, container soft delete, versioning or point-in-time restore. Enable all four so deletes and corruption are recoverable (point-in-time restore needs soft delete, versioning and the change feed first). Accounts with a hierarchical namespace (Data Lake Storage) and premium accounts do not support versioning or point-in-time restore: record those as exceptions."
     manual: false
   # protected items attached (estate-wide) [BLOB-RE-C, BLOB-RE-R]
@@ -938,7 +938,7 @@ rules:
     title: "WAF-DATA-BLOB-12. Storage accounts send diagnostic logs and metrics to Log Analytics"
     severity: low
     query: "$.opsPosture.diagnosticCoverage[?(@.type == 'microsoft.storage/storageaccounts' && @.coveragePct < 100)]"
-    assert: { type: countEquals, value: 0, gate: "$.opsPosture.diagnosticCoverage[?(@.type == 'microsoft.storage/storageaccounts')]" }
+    assert: { type: countEquals, value: 0, gate: "$.opsPosture.diagnosticCoverage[?(@.type == 'microsoft.storage/storageaccounts')]", completeGate: "$.opsPosture.diagnosticCoverage[?(@.type == 'microsoft.storage/storageaccounts' && @.complete == true)]" }
     remediation: "WAF-DATA-BLOB-12. Some storage accounts have no diagnostic setting. Use metrics and diagnostic logs for alerts and subscribe to Service Health."
     manual: false
 
@@ -950,7 +950,7 @@ rules:
     title: "WAF-DATA-BLOB-13. Access tiers and lifecycle management move cold data to cheaper tiers"
     severity: low
     query: "$.domains.storage.lifecyclePolicies[?(@.tieringRuleCount == 0 && @.premium == false)]"
-    assert: { type: countEquals, value: 0, gate: "$.domains.storage.lifecyclePoliciesMeasured" }
+    assert: { type: countEquals, value: 0, gate: "$.domains.storage.lifecyclePoliciesMeasured", completeGate: "$.domains.storage.lifecyclePoliciesComplete" }
     remediation: "WAF-DATA-BLOB-13. The accounts listed have no enabled lifecycle management rule that moves data to the Cool, Cold or Archive tier (either no policy at all, or a policy with no tiering rule). Add a rule that tiers blobs down after a period without modification or access, and review the redundancy level against need. An account whose policy could not be read is not listed."
     manual: false
 

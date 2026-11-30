@@ -37,9 +37,12 @@ BeforeAll {
     $script:DocFile = Join-Path -Path $script:Root -ChildPath 'docs/frameworks/waf-service-guides-checklist.md'
     $script:Set = @(Get-RuleSet -Patterns @('waf.serviceguides'))[0]
 
+    # Issue #104: a fixture that says a dataset was Measured describes a read of ALL of it unless it says otherwise.
+    . (Join-Path $PSScriptRoot 'helpers/Add-ScoutTestCompleteFlag.ps1')
+
     function Invoke-ServiceGuideAssessment {
         param($Estate)
-        $json = $Estate | ConvertTo-Json -Depth 30 | ConvertFrom-Json -Depth 30
+        $json = Add-ScoutTestCompleteFlag -Collect $Estate
         @(Invoke-Assessment -Collect $json -RuleSet @($script:Set) -Assessment 'WAF: Service Guides')
     }
 

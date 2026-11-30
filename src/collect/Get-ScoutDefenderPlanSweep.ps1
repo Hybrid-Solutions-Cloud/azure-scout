@@ -23,6 +23,12 @@ $ErrorActionPreference = 'Stop'
 .PARAMETER Subscriptions
     Subscription objects with an `id` property and an optional `name` property.
 
+.PARAMETER Outcome
+    Issue #104. An optional hashtable the sweep fills with `Asked` (subscriptions it read) and `Failed` (subscriptions
+    whose read did not answer). A subscription that answered with no plans (404, or the provider not registered) is an
+    ANSWER; one that threw is not, and its plans are missing from the output. Without this the caller cannot tell the
+    two apart, and a Defender rule that passes on "no plan is on the Free tier" passes on subscriptions nobody read.
+
 .OUTPUTS
     One flat [pscustomobject] per Defender plan across every subscription:
     id / name / subscriptionId / subscriptionName / properties.pricingTier /
@@ -33,14 +39,19 @@ function Get-ScoutDefenderPlanSweep {
     param(
         [Parameter(Mandatory)]
         [AllowEmptyCollection()]
-        [object[]] $Subscriptions
+        [object[]] $Subscriptions,
+
+        [hashtable] $Outcome
     )
 
+    $askedCount = 0
+    $failedCount = 0
     $plans = @(
         foreach ($subscription in $Subscriptions) {
             $idProperty = if ($subscription) { $subscription.PSObject.Properties['id'] } else { $null }
             if ($null -eq $idProperty -or [string]::IsNullOrWhiteSpace([string] $idProperty.Value)) { continue }
             $subscriptionId = [string] $idProperty.Value
+            $askedCount++
             $nameProperty = $subscription.PSObject.Properties['name']
             $subscriptionName = if ($null -ne $nameProperty -and -not [string]::IsNullOrWhiteSpace([string] $nameProperty.Value)) {
                 [string] $nameProperty.Value
@@ -77,9 +88,11 @@ function Get-ScoutDefenderPlanSweep {
                 }
             }
             catch {
+                $failedCount++
                 Write-Warning "Get-ScoutDefenderPlanSweep: Defender plan collection failed for subscription '$subscriptionName' -- security.defenderPlans will omit it: $($_.Exception.Message)"
             }
         }
     )
+    if ($null -ne $Outcome) { $Outcome['Asked'] = $askedCount; $Outcome['Failed'] = $failedCount }
     return $plans
 }

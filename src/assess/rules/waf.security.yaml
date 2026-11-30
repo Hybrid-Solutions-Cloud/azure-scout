@@ -48,7 +48,7 @@ rules:
     title: "Threat detection enabled across resource types (Microsoft Defender for Cloud)"
     severity: high
     query: "$.security.defenderPlans[?(@.properties.pricingTier == 'Standard')]"
-    assert: { type: countGreaterThan, value: 0 }
+    assert: { type: countGreaterThan, value: 0, completeGate: "$.security.defenderPlansComplete" }
     remediation: "Enable Defender for Cloud plans across applicable resource types (servers, storage, SQL, containers, Key Vault) so threat detection coverage extends beyond baseline enablement."
     manual: false
 

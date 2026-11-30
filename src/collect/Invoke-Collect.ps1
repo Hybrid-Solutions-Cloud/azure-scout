@@ -3575,6 +3575,18 @@ resources
                        $Message -match '(?i)query\s+is\s+invalid')
     }
 
+    # Issue #104. A typed query that does not answer returns an EMPTY array, which is also what "this estate has none"
+    # looks like. Every query that did not answer in full is recorded here (key, scopes asked, scopes that failed, what to
+    # tell the reader) and ends up in `_meta.failedQueries`, which makes every rule reading that dataset NotAssessed.
+    $queryFailures = [System.Collections.Generic.List[object]]::new()
+    function Add-ScoutQueryFailure {
+        param([string] $Key, [int] $Asked, [int] $Failed, [string] $Scope)
+        $queryFailures.Add([pscustomobject]@{
+                Key = $Key; Asked = $Asked; Failed = $Failed
+                Reason = "The Resource Graph query for '$Key' did not answer for $Failed of $Asked $Scope; the dataset is empty or partial, not clean. Checks that read it are Not assessed."
+            })
+    }
+
     function Invoke-CollectQuery {
         param([string] $Key, [string] $Query, [string[]] $SubscriptionIds)
         try {
@@ -3595,6 +3607,7 @@ resources
 
             if (Test-ScoutDeterministicQueryError $errText) {
                 Write-Warning "Invoke-Collect: query '$Key' was rejected as invalid and will not be retried per subscription: $errText"
+                Add-ScoutQueryFailure -Key $Key -Asked 1 -Failed 1 -Scope 'query scope(s)'
                 return , @()
             }
 
@@ -3613,9 +3626,13 @@ resources
             # the whole dataset for this resource type: a single subscription with a
             # transient/DNS/token problem must not blank out every OTHER
             # subscription's data for the same query.
-            if (-not $SubscriptionIds -or @($SubscriptionIds).Count -eq 0) { return , @() }
+            if (-not $SubscriptionIds -or @($SubscriptionIds).Count -eq 0) {
+                Add-ScoutQueryFailure -Key $Key -Asked 1 -Failed 1 -Scope 'query scope(s)'
+                return , @()
+            }
 
             $rows = @()
+            $subscriptionFailures = 0
             foreach ($subId in $SubscriptionIds) {
                 try { $rows += Invoke-Arg -Query $Query -SubscriptionId $subId -OmitManagementGroup }
                 catch {
@@ -3624,8 +3641,12 @@ resources
                         Write-Verbose "Invoke-Collect: query '$Key' hit the known false 'resource provider not registered' condition for subscription '$subId' — ignoring (AB#399): $subErrText"
                         continue
                     }
+                    $subscriptionFailures++
                     Write-Warning "Invoke-Collect: query '$Key' failed for subscription '$subId' — skipping this subscription and continuing with the rest (AB#397): $subErrText"
                 }
+            }
+            if ($subscriptionFailures -gt 0) {
+                Add-ScoutQueryFailure -Key $Key -Asked @($SubscriptionIds).Count -Failed $subscriptionFailures -Scope 'subscription(s)'
             }
             return , $rows
         }
@@ -3914,7 +3935,15 @@ resources
     # pass already asked Azure, so Import-Governance does not ask a second time (and the typed
     # path, which has no raw pass, is the one place it still has to).
     $rbacNotRead = 'The Azure RBAC schedule reads run in the inventory pass or the Governance ingest; neither supplied them to this collect.'
+    # Issue #104: the four datasets' availability. $true only when EVERY read answered (Get-ScoutGovernanceDataset); a
+    # collect with no raw pass says "not read", which is false, and Import-Governance then reads them itself.
+    $governanceNotRead = 'This dataset was not read in this collect: no collection pass supplied it.'
     $rawGovernance = [pscustomobject]@{
+        roleAssignmentsAvailable = $false; roleAssignmentsReason = $governanceNotRead
+        policyAssignmentsAvailable = $false; policyAssignmentsReason = $governanceNotRead
+        budgetsAvailable = $false; budgetsReason = $governanceNotRead
+        resourceLocksAvailable = $false; resourceLocksReason = $governanceNotRead
+        governanceRead = $false; completeness = @()
         roleAssignments = @(); policyAssignments = @(); budgets = @(); resourceLocks = @()
         pimEligibility = @(); pimEligibilityAvailable = $false; pimEligibilityReason = $rbacNotRead
         roleAssignmentSchedules = @(); roleAssignmentSchedulesMeasured = $false; roleAssignmentSchedulesReason = $rbacNotRead
@@ -3926,6 +3955,19 @@ resources
             if ($governanceSource.PSObject.Properties[$key]) {
                 $rawGovernance.$key = @($governanceSource.$key | Where-Object { $_ })
             }
+        }
+        # Issue #104: the four availability flags, trusted only when the dataset says it ASKED (a stubbed or older
+        # dataset has none of them, and that is "not read", which stays false). `governanceRead` tells
+        # Import-Governance to reuse these rows and flags instead of re-reading.
+        if ($governanceSource.PSObject.Properties['policyAssignmentsAvailable']) {
+            $rawGovernance.governanceRead = $true
+            foreach ($flag in @('roleAssignmentsAvailable', 'policyAssignmentsAvailable', 'budgetsAvailable', 'resourceLocksAvailable')) {
+                if ($governanceSource.PSObject.Properties[$flag]) { $rawGovernance.$flag = [bool]$governanceSource.$flag }
+            }
+            foreach ($reason in @('roleAssignmentsReason', 'policyAssignmentsReason', 'budgetsReason', 'resourceLocksReason')) {
+                if ($governanceSource.PSObject.Properties[$reason]) { $rawGovernance.$reason = $governanceSource.$reason }
+            }
+            if ($governanceSource.PSObject.Properties['completeness']) { $rawGovernance.completeness = @($governanceSource.completeness | Where-Object { $_ }) }
         }
         # The flags are only trusted when the dataset says it ASKED: an older or stubbed dataset
         # object has no `pimEligibilityAvailable` at all, and that is "not read", not "not available".
@@ -3995,6 +4037,7 @@ resources
         }
         catch {
             Write-Warning "Invoke-Collect: query 'subscriptions' failed: $_ — the per-subscription retry (AB#397) is unavailable for the rest of this run because the subscription list itself could not be collected."
+            Add-ScoutQueryFailure -Key 'subscriptions' -Asked 1 -Failed 1 -Scope 'query scope(s)'
             $r['subscriptions'] = @()
         }
     }
@@ -4031,8 +4074,8 @@ resources
     # explicitly, outside the `$q.Keys` loop above, because a hashtable key with no `$q` entry is
     # never visited by that loop and `$r.arcSites` would otherwise be an access to a key that was
     # never set.
-    $r['arcSites'] = if ($inventoryShaped.ContainsKey('arcSites')) { @($inventoryShaped['arcSites']) } else { @() }
-    $r['azureLocalVirtualMachineInstances'] = if ($inventoryShaped.ContainsKey('azureLocalVirtualMachineInstances')) { @($inventoryShaped['azureLocalVirtualMachineInstances']) } else { @() }
+    $r['arcSites'] = @(if ($inventoryShaped.ContainsKey('arcSites')) { $inventoryShaped['arcSites'] })
+    $r['azureLocalVirtualMachineInstances'] = @(if ($inventoryShaped.ContainsKey('azureLocalVirtualMachineInstances')) { $inventoryShaped['azureLocalVirtualMachineInstances'] })
 
     # AB#6896. `recoveryVaults` is the SAME case and was missed: AB#6895 taught
     # ConvertFrom-ScoutInventory to shape Recovery Services vaults out of the raw `resources`
@@ -4043,9 +4086,28 @@ resources
     # vanishing-parent class (AB#6845) it was supposed to close.
     # `Collect.ShapedDatasetsReachTheResult.Tests.ps1` now fails if any shaped dataset is left
     # without a `$q` entry and without an explicit copy here, so the next one cannot go unnoticed.
-    $r['recoveryVaults'] = if ($inventoryShaped.ContainsKey('recoveryVaults')) { @($inventoryShaped['recoveryVaults']) } else { @() }
+    $r['recoveryVaults'] = @(if ($inventoryShaped.ContainsKey('recoveryVaults')) { $inventoryShaped['recoveryVaults'] })
+    # Issue #104. Every swept dataset carries `<name>Complete` ($true only when every parent's read answered) and
+    # `<name>Reason` (counts of what did not) beside its `<name>Measured`; ConvertFrom-ScoutInventory shapes them from
+    # the source operations. When no pass supplied the dataset the flag is $false and the reason says so.
+    # Word for word what ConvertFrom-ScoutInventory writes when a pass ran but made no request for the dataset, so the typed
+    # path and the inverted path produce the same collect.json (tests/Collect.SinglePassInversion pins that).
+    $notReadReason = 'This dataset was not read in this run: no request was made for it (the sweep did not run, or there was nothing of that kind to read).'
+    # One record per sweep dataset (parents asked / answered / failed). Turned into collection-health rows below.
+    $r['sweepCompleteness'] = @(if ($inventoryShaped.ContainsKey('sweepCompleteness')) { $inventoryShaped['sweepCompleteness'] })
+    # REST-fed per-subscription datasets: same contract, one parent per subscription.
+    $r['advisorScoresComplete'] = [bool]($inventoryShaped.ContainsKey('advisorScoresComplete') -and $inventoryShaped['advisorScoresComplete'])
+    $r['advisorScoresReason'] = if ($inventoryShaped.ContainsKey('advisorScoresReason')) { $inventoryShaped['advisorScoresReason'] } else { $notReadReason }
+    $r['arcSitesComplete'] = [bool]($inventoryShaped.ContainsKey('arcSitesComplete') -and $inventoryShaped['arcSitesComplete'])
+    $r['arcSitesReason'] = if ($inventoryShaped.ContainsKey('arcSitesReason')) { $inventoryShaped['arcSitesReason'] } else { $notReadReason }
+    $r['policyDefinitionsComplete'] = [bool]($inventoryShaped.ContainsKey('policyDefinitionsComplete') -and $inventoryShaped['policyDefinitionsComplete'])
+    $r['policyDefinitionsReason'] = if ($inventoryShaped.ContainsKey('policyDefinitionsReason')) { $inventoryShaped['policyDefinitionsReason'] } else { $notReadReason }
+    $r['policySetDefinitionsComplete'] = [bool]($inventoryShaped.ContainsKey('policySetDefinitionsComplete') -and $inventoryShaped['policySetDefinitionsComplete'])
+    $r['policySetDefinitionsReason'] = if ($inventoryShaped.ContainsKey('policySetDefinitionsReason')) { $inventoryShaped['policySetDefinitionsReason'] } else { $notReadReason }
     # True only when the diagnostic-settings ARM sweep ran (there is no typed query for it).
     $r['diagnosticCoverageMeasured'] = [bool]($inventoryShaped.ContainsKey('diagnosticCoverageMeasured') -and $inventoryShaped['diagnosticCoverageMeasured'])
+    $r['diagnosticCoverageComplete'] = [bool]($inventoryShaped.ContainsKey('diagnosticCoverageComplete') -and $inventoryShaped['diagnosticCoverageComplete'])
+    $r['diagnosticCoverageReason'] = if ($inventoryShaped.ContainsKey('diagnosticCoverageReason')) { $inventoryShaped['diagnosticCoverageReason'] } else { $notReadReason }
 
     # AB#9300 phase 4, batch 2. Eight per-resource ARM GET datasets and their `...Measured` flags
     # -- the same situation as diagnosticCoverageMeasured and recoveryVaults: there is no typed
@@ -4054,27 +4116,45 @@ resources
     # enforces. Empty / $false whenever the ARM-child sweep did not run (the typed-query path, or
     # a raw pass without it) -- "not asked", never "asked and found none" -- and a rule gates on
     # the flag to report NotAssessed.
-    $r['blobServiceProperties'] = if ($inventoryShaped.ContainsKey('blobServiceProperties')) { @($inventoryShaped['blobServiceProperties']) } else { @() }
+    $r['blobServiceProperties'] = @(if ($inventoryShaped.ContainsKey('blobServiceProperties')) { $inventoryShaped['blobServiceProperties'] })
     $r['blobServicePropertiesMeasured'] = [bool]($inventoryShaped.ContainsKey('blobServicePropertiesMeasured') -and $inventoryShaped['blobServicePropertiesMeasured'])
-    $r['fileServiceProperties'] = if ($inventoryShaped.ContainsKey('fileServiceProperties')) { @($inventoryShaped['fileServiceProperties']) } else { @() }
+    $r['blobServicePropertiesComplete'] = [bool]($inventoryShaped.ContainsKey('blobServicePropertiesComplete') -and $inventoryShaped['blobServicePropertiesComplete'])
+    $r['blobServicePropertiesReason'] = if ($inventoryShaped.ContainsKey('blobServicePropertiesReason')) { $inventoryShaped['blobServicePropertiesReason'] } else { $notReadReason }
+    $r['fileServiceProperties'] = @(if ($inventoryShaped.ContainsKey('fileServiceProperties')) { $inventoryShaped['fileServiceProperties'] })
     $r['fileServicePropertiesMeasured'] = [bool]($inventoryShaped.ContainsKey('fileServicePropertiesMeasured') -and $inventoryShaped['fileServicePropertiesMeasured'])
-    $r['sqlServerAuditing'] = if ($inventoryShaped.ContainsKey('sqlServerAuditing')) { @($inventoryShaped['sqlServerAuditing']) } else { @() }
+    $r['fileServicePropertiesComplete'] = [bool]($inventoryShaped.ContainsKey('fileServicePropertiesComplete') -and $inventoryShaped['fileServicePropertiesComplete'])
+    $r['fileServicePropertiesReason'] = if ($inventoryShaped.ContainsKey('fileServicePropertiesReason')) { $inventoryShaped['fileServicePropertiesReason'] } else { $notReadReason }
+    $r['sqlServerAuditing'] = @(if ($inventoryShaped.ContainsKey('sqlServerAuditing')) { $inventoryShaped['sqlServerAuditing'] })
     $r['sqlServerAuditingMeasured'] = [bool]($inventoryShaped.ContainsKey('sqlServerAuditingMeasured') -and $inventoryShaped['sqlServerAuditingMeasured'])
-    $r['sqlFailoverGroups'] = if ($inventoryShaped.ContainsKey('sqlFailoverGroups')) { @($inventoryShaped['sqlFailoverGroups']) } else { @() }
+    $r['sqlServerAuditingComplete'] = [bool]($inventoryShaped.ContainsKey('sqlServerAuditingComplete') -and $inventoryShaped['sqlServerAuditingComplete'])
+    $r['sqlServerAuditingReason'] = if ($inventoryShaped.ContainsKey('sqlServerAuditingReason')) { $inventoryShaped['sqlServerAuditingReason'] } else { $notReadReason }
+    $r['sqlFailoverGroups'] = @(if ($inventoryShaped.ContainsKey('sqlFailoverGroups')) { $inventoryShaped['sqlFailoverGroups'] })
     $r['sqlFailoverGroupsMeasured'] = [bool]($inventoryShaped.ContainsKey('sqlFailoverGroupsMeasured') -and $inventoryShaped['sqlFailoverGroupsMeasured'])
-    $r['webAppConfig'] = if ($inventoryShaped.ContainsKey('webAppConfig')) { @($inventoryShaped['webAppConfig']) } else { @() }
+    $r['sqlFailoverGroupsComplete'] = [bool]($inventoryShaped.ContainsKey('sqlFailoverGroupsComplete') -and $inventoryShaped['sqlFailoverGroupsComplete'])
+    $r['sqlFailoverGroupsReason'] = if ($inventoryShaped.ContainsKey('sqlFailoverGroupsReason')) { $inventoryShaped['sqlFailoverGroupsReason'] } else { $notReadReason }
+    $r['webAppConfig'] = @(if ($inventoryShaped.ContainsKey('webAppConfig')) { $inventoryShaped['webAppConfig'] })
     $r['webAppConfigMeasured'] = [bool]($inventoryShaped.ContainsKey('webAppConfigMeasured') -and $inventoryShaped['webAppConfigMeasured'])
-    $r['webAppBasicAuth'] = if ($inventoryShaped.ContainsKey('webAppBasicAuth')) { @($inventoryShaped['webAppBasicAuth']) } else { @() }
+    $r['webAppConfigComplete'] = [bool]($inventoryShaped.ContainsKey('webAppConfigComplete') -and $inventoryShaped['webAppConfigComplete'])
+    $r['webAppConfigReason'] = if ($inventoryShaped.ContainsKey('webAppConfigReason')) { $inventoryShaped['webAppConfigReason'] } else { $notReadReason }
+    $r['webAppBasicAuth'] = @(if ($inventoryShaped.ContainsKey('webAppBasicAuth')) { $inventoryShaped['webAppBasicAuth'] })
     $r['webAppBasicAuthMeasured'] = [bool]($inventoryShaped.ContainsKey('webAppBasicAuthMeasured') -and $inventoryShaped['webAppBasicAuthMeasured'])
-    $r['eventHubGeoDr'] = if ($inventoryShaped.ContainsKey('eventHubGeoDr')) { @($inventoryShaped['eventHubGeoDr']) } else { @() }
+    $r['webAppBasicAuthComplete'] = [bool]($inventoryShaped.ContainsKey('webAppBasicAuthComplete') -and $inventoryShaped['webAppBasicAuthComplete'])
+    $r['webAppBasicAuthReason'] = if ($inventoryShaped.ContainsKey('webAppBasicAuthReason')) { $inventoryShaped['webAppBasicAuthReason'] } else { $notReadReason }
+    $r['eventHubGeoDr'] = @(if ($inventoryShaped.ContainsKey('eventHubGeoDr')) { $inventoryShaped['eventHubGeoDr'] })
     $r['eventHubGeoDrMeasured'] = [bool]($inventoryShaped.ContainsKey('eventHubGeoDrMeasured') -and $inventoryShaped['eventHubGeoDrMeasured'])
-    $r['redisEnterpriseDatabases'] = if ($inventoryShaped.ContainsKey('redisEnterpriseDatabases')) { @($inventoryShaped['redisEnterpriseDatabases']) } else { @() }
+    $r['eventHubGeoDrComplete'] = [bool]($inventoryShaped.ContainsKey('eventHubGeoDrComplete') -and $inventoryShaped['eventHubGeoDrComplete'])
+    $r['eventHubGeoDrReason'] = if ($inventoryShaped.ContainsKey('eventHubGeoDrReason')) { $inventoryShaped['eventHubGeoDrReason'] } else { $notReadReason }
+    $r['redisEnterpriseDatabases'] = @(if ($inventoryShaped.ContainsKey('redisEnterpriseDatabases')) { $inventoryShaped['redisEnterpriseDatabases'] })
     $r['redisEnterpriseDatabasesMeasured'] = [bool]($inventoryShaped.ContainsKey('redisEnterpriseDatabasesMeasured') -and $inventoryShaped['redisEnterpriseDatabasesMeasured'])
+    $r['redisEnterpriseDatabasesComplete'] = [bool]($inventoryShaped.ContainsKey('redisEnterpriseDatabasesComplete') -and $inventoryShaped['redisEnterpriseDatabasesComplete'])
+    $r['redisEnterpriseDatabasesReason'] = if ($inventoryShaped.ContainsKey('redisEnterpriseDatabasesReason')) { $inventoryShaped['redisEnterpriseDatabasesReason'] } else { $notReadReason }
 
     # AB#9300 (depth wiring). Storage lifecycle management policies -- the same situation: no KQL can
     # produce them (one ARM GET per blob-capable storage account), so an explicit copy and a Measured flag.
-    $r['lifecyclePolicies'] = if ($inventoryShaped.ContainsKey('lifecyclePolicies')) { @($inventoryShaped['lifecyclePolicies']) } else { @() }
+    $r['lifecyclePolicies'] = @(if ($inventoryShaped.ContainsKey('lifecyclePolicies')) { $inventoryShaped['lifecyclePolicies'] })
     $r['lifecyclePoliciesMeasured'] = [bool]($inventoryShaped.ContainsKey('lifecyclePoliciesMeasured') -and $inventoryShaped['lifecyclePoliciesMeasured'])
+    $r['lifecyclePoliciesComplete'] = [bool]($inventoryShaped.ContainsKey('lifecyclePoliciesComplete') -and $inventoryShaped['lifecyclePoliciesComplete'])
+    $r['lifecyclePoliciesReason'] = if ($inventoryShaped.ContainsKey('lifecyclePoliciesReason')) { $inventoryShaped['lifecyclePoliciesReason'] } else { $notReadReason }
 
     # AB#9300, 3.18.19. The thirteen Azure VMware Solution private-cloud child datasets and their
     # `...Measured` flags -- the same situation again: ARM REST reads Resource Graph cannot supply, so
@@ -4083,32 +4163,58 @@ resources
     # makes no request then).
     # Written out key by key, not looped: tests/Collect.ShapedDatasetsReachTheResult.Tests.ps1 finds
     # the copies by scanning for `$r['name'] =`, which is how it catches a shaped dataset nobody wired up.
-    $r['avsClusters'] = if ($inventoryShaped.ContainsKey('avsClusters')) { @($inventoryShaped['avsClusters']) } else { @() }
+    $r['avsClusters'] = @(if ($inventoryShaped.ContainsKey('avsClusters')) { $inventoryShaped['avsClusters'] })
     $r['avsClustersMeasured'] = [bool]($inventoryShaped.ContainsKey('avsClustersMeasured') -and $inventoryShaped['avsClustersMeasured'])
-    $r['avsDatastores'] = if ($inventoryShaped.ContainsKey('avsDatastores')) { @($inventoryShaped['avsDatastores']) } else { @() }
+    $r['avsClustersComplete'] = [bool]($inventoryShaped.ContainsKey('avsClustersComplete') -and $inventoryShaped['avsClustersComplete'])
+    $r['avsClustersReason'] = if ($inventoryShaped.ContainsKey('avsClustersReason')) { $inventoryShaped['avsClustersReason'] } else { $notReadReason }
+    $r['avsDatastores'] = @(if ($inventoryShaped.ContainsKey('avsDatastores')) { $inventoryShaped['avsDatastores'] })
     $r['avsDatastoresMeasured'] = [bool]($inventoryShaped.ContainsKey('avsDatastoresMeasured') -and $inventoryShaped['avsDatastoresMeasured'])
-    $r['avsPlacementPolicies'] = if ($inventoryShaped.ContainsKey('avsPlacementPolicies')) { @($inventoryShaped['avsPlacementPolicies']) } else { @() }
+    $r['avsDatastoresComplete'] = [bool]($inventoryShaped.ContainsKey('avsDatastoresComplete') -and $inventoryShaped['avsDatastoresComplete'])
+    $r['avsDatastoresReason'] = if ($inventoryShaped.ContainsKey('avsDatastoresReason')) { $inventoryShaped['avsDatastoresReason'] } else { $notReadReason }
+    $r['avsPlacementPolicies'] = @(if ($inventoryShaped.ContainsKey('avsPlacementPolicies')) { $inventoryShaped['avsPlacementPolicies'] })
     $r['avsPlacementPoliciesMeasured'] = [bool]($inventoryShaped.ContainsKey('avsPlacementPoliciesMeasured') -and $inventoryShaped['avsPlacementPoliciesMeasured'])
-    $r['avsAddons'] = if ($inventoryShaped.ContainsKey('avsAddons')) { @($inventoryShaped['avsAddons']) } else { @() }
+    $r['avsPlacementPoliciesComplete'] = [bool]($inventoryShaped.ContainsKey('avsPlacementPoliciesComplete') -and $inventoryShaped['avsPlacementPoliciesComplete'])
+    $r['avsPlacementPoliciesReason'] = if ($inventoryShaped.ContainsKey('avsPlacementPoliciesReason')) { $inventoryShaped['avsPlacementPoliciesReason'] } else { $notReadReason }
+    $r['avsAddons'] = @(if ($inventoryShaped.ContainsKey('avsAddons')) { $inventoryShaped['avsAddons'] })
     $r['avsAddonsMeasured'] = [bool]($inventoryShaped.ContainsKey('avsAddonsMeasured') -and $inventoryShaped['avsAddonsMeasured'])
-    $r['avsGlobalReachConnections'] = if ($inventoryShaped.ContainsKey('avsGlobalReachConnections')) { @($inventoryShaped['avsGlobalReachConnections']) } else { @() }
+    $r['avsAddonsComplete'] = [bool]($inventoryShaped.ContainsKey('avsAddonsComplete') -and $inventoryShaped['avsAddonsComplete'])
+    $r['avsAddonsReason'] = if ($inventoryShaped.ContainsKey('avsAddonsReason')) { $inventoryShaped['avsAddonsReason'] } else { $notReadReason }
+    $r['avsGlobalReachConnections'] = @(if ($inventoryShaped.ContainsKey('avsGlobalReachConnections')) { $inventoryShaped['avsGlobalReachConnections'] })
     $r['avsGlobalReachConnectionsMeasured'] = [bool]($inventoryShaped.ContainsKey('avsGlobalReachConnectionsMeasured') -and $inventoryShaped['avsGlobalReachConnectionsMeasured'])
-    $r['avsAuthorizations'] = if ($inventoryShaped.ContainsKey('avsAuthorizations')) { @($inventoryShaped['avsAuthorizations']) } else { @() }
+    $r['avsGlobalReachConnectionsComplete'] = [bool]($inventoryShaped.ContainsKey('avsGlobalReachConnectionsComplete') -and $inventoryShaped['avsGlobalReachConnectionsComplete'])
+    $r['avsGlobalReachConnectionsReason'] = if ($inventoryShaped.ContainsKey('avsGlobalReachConnectionsReason')) { $inventoryShaped['avsGlobalReachConnectionsReason'] } else { $notReadReason }
+    $r['avsAuthorizations'] = @(if ($inventoryShaped.ContainsKey('avsAuthorizations')) { $inventoryShaped['avsAuthorizations'] })
     $r['avsAuthorizationsMeasured'] = [bool]($inventoryShaped.ContainsKey('avsAuthorizationsMeasured') -and $inventoryShaped['avsAuthorizationsMeasured'])
-    $r['avsCloudLinks'] = if ($inventoryShaped.ContainsKey('avsCloudLinks')) { @($inventoryShaped['avsCloudLinks']) } else { @() }
+    $r['avsAuthorizationsComplete'] = [bool]($inventoryShaped.ContainsKey('avsAuthorizationsComplete') -and $inventoryShaped['avsAuthorizationsComplete'])
+    $r['avsAuthorizationsReason'] = if ($inventoryShaped.ContainsKey('avsAuthorizationsReason')) { $inventoryShaped['avsAuthorizationsReason'] } else { $notReadReason }
+    $r['avsCloudLinks'] = @(if ($inventoryShaped.ContainsKey('avsCloudLinks')) { $inventoryShaped['avsCloudLinks'] })
     $r['avsCloudLinksMeasured'] = [bool]($inventoryShaped.ContainsKey('avsCloudLinksMeasured') -and $inventoryShaped['avsCloudLinksMeasured'])
-    $r['avsSegments'] = if ($inventoryShaped.ContainsKey('avsSegments')) { @($inventoryShaped['avsSegments']) } else { @() }
+    $r['avsCloudLinksComplete'] = [bool]($inventoryShaped.ContainsKey('avsCloudLinksComplete') -and $inventoryShaped['avsCloudLinksComplete'])
+    $r['avsCloudLinksReason'] = if ($inventoryShaped.ContainsKey('avsCloudLinksReason')) { $inventoryShaped['avsCloudLinksReason'] } else { $notReadReason }
+    $r['avsSegments'] = @(if ($inventoryShaped.ContainsKey('avsSegments')) { $inventoryShaped['avsSegments'] })
     $r['avsSegmentsMeasured'] = [bool]($inventoryShaped.ContainsKey('avsSegmentsMeasured') -and $inventoryShaped['avsSegmentsMeasured'])
-    $r['avsDhcpConfigurations'] = if ($inventoryShaped.ContainsKey('avsDhcpConfigurations')) { @($inventoryShaped['avsDhcpConfigurations']) } else { @() }
+    $r['avsSegmentsComplete'] = [bool]($inventoryShaped.ContainsKey('avsSegmentsComplete') -and $inventoryShaped['avsSegmentsComplete'])
+    $r['avsSegmentsReason'] = if ($inventoryShaped.ContainsKey('avsSegmentsReason')) { $inventoryShaped['avsSegmentsReason'] } else { $notReadReason }
+    $r['avsDhcpConfigurations'] = @(if ($inventoryShaped.ContainsKey('avsDhcpConfigurations')) { $inventoryShaped['avsDhcpConfigurations'] })
     $r['avsDhcpConfigurationsMeasured'] = [bool]($inventoryShaped.ContainsKey('avsDhcpConfigurationsMeasured') -and $inventoryShaped['avsDhcpConfigurationsMeasured'])
-    $r['avsDnsServices'] = if ($inventoryShaped.ContainsKey('avsDnsServices')) { @($inventoryShaped['avsDnsServices']) } else { @() }
+    $r['avsDhcpConfigurationsComplete'] = [bool]($inventoryShaped.ContainsKey('avsDhcpConfigurationsComplete') -and $inventoryShaped['avsDhcpConfigurationsComplete'])
+    $r['avsDhcpConfigurationsReason'] = if ($inventoryShaped.ContainsKey('avsDhcpConfigurationsReason')) { $inventoryShaped['avsDhcpConfigurationsReason'] } else { $notReadReason }
+    $r['avsDnsServices'] = @(if ($inventoryShaped.ContainsKey('avsDnsServices')) { $inventoryShaped['avsDnsServices'] })
     $r['avsDnsServicesMeasured'] = [bool]($inventoryShaped.ContainsKey('avsDnsServicesMeasured') -and $inventoryShaped['avsDnsServicesMeasured'])
-    $r['avsGateways'] = if ($inventoryShaped.ContainsKey('avsGateways')) { @($inventoryShaped['avsGateways']) } else { @() }
+    $r['avsDnsServicesComplete'] = [bool]($inventoryShaped.ContainsKey('avsDnsServicesComplete') -and $inventoryShaped['avsDnsServicesComplete'])
+    $r['avsDnsServicesReason'] = if ($inventoryShaped.ContainsKey('avsDnsServicesReason')) { $inventoryShaped['avsDnsServicesReason'] } else { $notReadReason }
+    $r['avsGateways'] = @(if ($inventoryShaped.ContainsKey('avsGateways')) { $inventoryShaped['avsGateways'] })
     $r['avsGatewaysMeasured'] = [bool]($inventoryShaped.ContainsKey('avsGatewaysMeasured') -and $inventoryShaped['avsGatewaysMeasured'])
-    $r['avsIscsiPaths'] = if ($inventoryShaped.ContainsKey('avsIscsiPaths')) { @($inventoryShaped['avsIscsiPaths']) } else { @() }
+    $r['avsGatewaysComplete'] = [bool]($inventoryShaped.ContainsKey('avsGatewaysComplete') -and $inventoryShaped['avsGatewaysComplete'])
+    $r['avsGatewaysReason'] = if ($inventoryShaped.ContainsKey('avsGatewaysReason')) { $inventoryShaped['avsGatewaysReason'] } else { $notReadReason }
+    $r['avsIscsiPaths'] = @(if ($inventoryShaped.ContainsKey('avsIscsiPaths')) { $inventoryShaped['avsIscsiPaths'] })
     $r['avsIscsiPathsMeasured'] = [bool]($inventoryShaped.ContainsKey('avsIscsiPathsMeasured') -and $inventoryShaped['avsIscsiPathsMeasured'])
-    $r['avsMaintenances'] = if ($inventoryShaped.ContainsKey('avsMaintenances')) { @($inventoryShaped['avsMaintenances']) } else { @() }
+    $r['avsIscsiPathsComplete'] = [bool]($inventoryShaped.ContainsKey('avsIscsiPathsComplete') -and $inventoryShaped['avsIscsiPathsComplete'])
+    $r['avsIscsiPathsReason'] = if ($inventoryShaped.ContainsKey('avsIscsiPathsReason')) { $inventoryShaped['avsIscsiPathsReason'] } else { $notReadReason }
+    $r['avsMaintenances'] = @(if ($inventoryShaped.ContainsKey('avsMaintenances')) { $inventoryShaped['avsMaintenances'] })
     $r['avsMaintenancesMeasured'] = [bool]($inventoryShaped.ContainsKey('avsMaintenancesMeasured') -and $inventoryShaped['avsMaintenancesMeasured'])
+    $r['avsMaintenancesComplete'] = [bool]($inventoryShaped.ContainsKey('avsMaintenancesComplete') -and $inventoryShaped['avsMaintenancesComplete'])
+    $r['avsMaintenancesReason'] = if ($inventoryShaped.ContainsKey('avsMaintenancesReason')) { $inventoryShaped['avsMaintenancesReason'] } else { $notReadReason }
 
     # AB#9300, 3.18.20. The twenty-six depth datasets and their `...Measured` flags (Front Door, SQL database and
     # server policies, Azure Local cluster updates, security and Arc settings, Event Hubs and Service Bus access
@@ -4116,58 +4222,110 @@ resources
     # ARM REST reads Resource Graph cannot supply, so no typed query and an explicit copy each. Empty / $false
     # whenever the ARM-child sweep did not run, and always when no parent of the type exists (the sweep makes no
     # request then). Written out key by key, not looped, for the reason given above.
-    $r['afdOriginGroups'] = if ($inventoryShaped.ContainsKey('afdOriginGroups')) { @($inventoryShaped['afdOriginGroups']) } else { @() }
+    $r['afdOriginGroups'] = @(if ($inventoryShaped.ContainsKey('afdOriginGroups')) { $inventoryShaped['afdOriginGroups'] })
     $r['afdOriginGroupsMeasured'] = [bool]($inventoryShaped.ContainsKey('afdOriginGroupsMeasured') -and $inventoryShaped['afdOriginGroupsMeasured'])
-    $r['afdOrigins'] = if ($inventoryShaped.ContainsKey('afdOrigins')) { @($inventoryShaped['afdOrigins']) } else { @() }
+    $r['afdOriginGroupsComplete'] = [bool]($inventoryShaped.ContainsKey('afdOriginGroupsComplete') -and $inventoryShaped['afdOriginGroupsComplete'])
+    $r['afdOriginGroupsReason'] = if ($inventoryShaped.ContainsKey('afdOriginGroupsReason')) { $inventoryShaped['afdOriginGroupsReason'] } else { $notReadReason }
+    $r['afdOrigins'] = @(if ($inventoryShaped.ContainsKey('afdOrigins')) { $inventoryShaped['afdOrigins'] })
     $r['afdOriginsMeasured'] = [bool]($inventoryShaped.ContainsKey('afdOriginsMeasured') -and $inventoryShaped['afdOriginsMeasured'])
-    $r['afdEndpoints'] = if ($inventoryShaped.ContainsKey('afdEndpoints')) { @($inventoryShaped['afdEndpoints']) } else { @() }
+    $r['afdOriginsComplete'] = [bool]($inventoryShaped.ContainsKey('afdOriginsComplete') -and $inventoryShaped['afdOriginsComplete'])
+    $r['afdOriginsReason'] = if ($inventoryShaped.ContainsKey('afdOriginsReason')) { $inventoryShaped['afdOriginsReason'] } else { $notReadReason }
+    $r['afdEndpoints'] = @(if ($inventoryShaped.ContainsKey('afdEndpoints')) { $inventoryShaped['afdEndpoints'] })
     $r['afdEndpointsMeasured'] = [bool]($inventoryShaped.ContainsKey('afdEndpointsMeasured') -and $inventoryShaped['afdEndpointsMeasured'])
-    $r['afdRoutes'] = if ($inventoryShaped.ContainsKey('afdRoutes')) { @($inventoryShaped['afdRoutes']) } else { @() }
+    $r['afdEndpointsComplete'] = [bool]($inventoryShaped.ContainsKey('afdEndpointsComplete') -and $inventoryShaped['afdEndpointsComplete'])
+    $r['afdEndpointsReason'] = if ($inventoryShaped.ContainsKey('afdEndpointsReason')) { $inventoryShaped['afdEndpointsReason'] } else { $notReadReason }
+    $r['afdRoutes'] = @(if ($inventoryShaped.ContainsKey('afdRoutes')) { $inventoryShaped['afdRoutes'] })
     $r['afdRoutesMeasured'] = [bool]($inventoryShaped.ContainsKey('afdRoutesMeasured') -and $inventoryShaped['afdRoutesMeasured'])
-    $r['afdCustomDomains'] = if ($inventoryShaped.ContainsKey('afdCustomDomains')) { @($inventoryShaped['afdCustomDomains']) } else { @() }
+    $r['afdRoutesComplete'] = [bool]($inventoryShaped.ContainsKey('afdRoutesComplete') -and $inventoryShaped['afdRoutesComplete'])
+    $r['afdRoutesReason'] = if ($inventoryShaped.ContainsKey('afdRoutesReason')) { $inventoryShaped['afdRoutesReason'] } else { $notReadReason }
+    $r['afdCustomDomains'] = @(if ($inventoryShaped.ContainsKey('afdCustomDomains')) { $inventoryShaped['afdCustomDomains'] })
     $r['afdCustomDomainsMeasured'] = [bool]($inventoryShaped.ContainsKey('afdCustomDomainsMeasured') -and $inventoryShaped['afdCustomDomainsMeasured'])
-    $r['afdSecurityPolicies'] = if ($inventoryShaped.ContainsKey('afdSecurityPolicies')) { @($inventoryShaped['afdSecurityPolicies']) } else { @() }
+    $r['afdCustomDomainsComplete'] = [bool]($inventoryShaped.ContainsKey('afdCustomDomainsComplete') -and $inventoryShaped['afdCustomDomainsComplete'])
+    $r['afdCustomDomainsReason'] = if ($inventoryShaped.ContainsKey('afdCustomDomainsReason')) { $inventoryShaped['afdCustomDomainsReason'] } else { $notReadReason }
+    $r['afdSecurityPolicies'] = @(if ($inventoryShaped.ContainsKey('afdSecurityPolicies')) { $inventoryShaped['afdSecurityPolicies'] })
     $r['afdSecurityPoliciesMeasured'] = [bool]($inventoryShaped.ContainsKey('afdSecurityPoliciesMeasured') -and $inventoryShaped['afdSecurityPoliciesMeasured'])
-    $r['sqlBackupShortTerm'] = if ($inventoryShaped.ContainsKey('sqlBackupShortTerm')) { @($inventoryShaped['sqlBackupShortTerm']) } else { @() }
+    $r['afdSecurityPoliciesComplete'] = [bool]($inventoryShaped.ContainsKey('afdSecurityPoliciesComplete') -and $inventoryShaped['afdSecurityPoliciesComplete'])
+    $r['afdSecurityPoliciesReason'] = if ($inventoryShaped.ContainsKey('afdSecurityPoliciesReason')) { $inventoryShaped['afdSecurityPoliciesReason'] } else { $notReadReason }
+    $r['sqlBackupShortTerm'] = @(if ($inventoryShaped.ContainsKey('sqlBackupShortTerm')) { $inventoryShaped['sqlBackupShortTerm'] })
     $r['sqlBackupShortTermMeasured'] = [bool]($inventoryShaped.ContainsKey('sqlBackupShortTermMeasured') -and $inventoryShaped['sqlBackupShortTermMeasured'])
-    $r['sqlBackupLongTerm'] = if ($inventoryShaped.ContainsKey('sqlBackupLongTerm')) { @($inventoryShaped['sqlBackupLongTerm']) } else { @() }
+    $r['sqlBackupShortTermComplete'] = [bool]($inventoryShaped.ContainsKey('sqlBackupShortTermComplete') -and $inventoryShaped['sqlBackupShortTermComplete'])
+    $r['sqlBackupShortTermReason'] = if ($inventoryShaped.ContainsKey('sqlBackupShortTermReason')) { $inventoryShaped['sqlBackupShortTermReason'] } else { $notReadReason }
+    $r['sqlBackupLongTerm'] = @(if ($inventoryShaped.ContainsKey('sqlBackupLongTerm')) { $inventoryShaped['sqlBackupLongTerm'] })
     $r['sqlBackupLongTermMeasured'] = [bool]($inventoryShaped.ContainsKey('sqlBackupLongTermMeasured') -and $inventoryShaped['sqlBackupLongTermMeasured'])
-    $r['sqlTde'] = if ($inventoryShaped.ContainsKey('sqlTde')) { @($inventoryShaped['sqlTde']) } else { @() }
+    $r['sqlBackupLongTermComplete'] = [bool]($inventoryShaped.ContainsKey('sqlBackupLongTermComplete') -and $inventoryShaped['sqlBackupLongTermComplete'])
+    $r['sqlBackupLongTermReason'] = if ($inventoryShaped.ContainsKey('sqlBackupLongTermReason')) { $inventoryShaped['sqlBackupLongTermReason'] } else { $notReadReason }
+    $r['sqlTde'] = @(if ($inventoryShaped.ContainsKey('sqlTde')) { $inventoryShaped['sqlTde'] })
     $r['sqlTdeMeasured'] = [bool]($inventoryShaped.ContainsKey('sqlTdeMeasured') -and $inventoryShaped['sqlTdeMeasured'])
-    $r['sqlFirewallRules'] = if ($inventoryShaped.ContainsKey('sqlFirewallRules')) { @($inventoryShaped['sqlFirewallRules']) } else { @() }
+    $r['sqlTdeComplete'] = [bool]($inventoryShaped.ContainsKey('sqlTdeComplete') -and $inventoryShaped['sqlTdeComplete'])
+    $r['sqlTdeReason'] = if ($inventoryShaped.ContainsKey('sqlTdeReason')) { $inventoryShaped['sqlTdeReason'] } else { $notReadReason }
+    $r['sqlFirewallRules'] = @(if ($inventoryShaped.ContainsKey('sqlFirewallRules')) { $inventoryShaped['sqlFirewallRules'] })
     $r['sqlFirewallRulesMeasured'] = [bool]($inventoryShaped.ContainsKey('sqlFirewallRulesMeasured') -and $inventoryShaped['sqlFirewallRulesMeasured'])
-    $r['sqlEncryptionProtector'] = if ($inventoryShaped.ContainsKey('sqlEncryptionProtector')) { @($inventoryShaped['sqlEncryptionProtector']) } else { @() }
+    $r['sqlFirewallRulesComplete'] = [bool]($inventoryShaped.ContainsKey('sqlFirewallRulesComplete') -and $inventoryShaped['sqlFirewallRulesComplete'])
+    $r['sqlFirewallRulesReason'] = if ($inventoryShaped.ContainsKey('sqlFirewallRulesReason')) { $inventoryShaped['sqlFirewallRulesReason'] } else { $notReadReason }
+    $r['sqlEncryptionProtector'] = @(if ($inventoryShaped.ContainsKey('sqlEncryptionProtector')) { $inventoryShaped['sqlEncryptionProtector'] })
     $r['sqlEncryptionProtectorMeasured'] = [bool]($inventoryShaped.ContainsKey('sqlEncryptionProtectorMeasured') -and $inventoryShaped['sqlEncryptionProtectorMeasured'])
-    $r['sqlSecurityAlertPolicies'] = if ($inventoryShaped.ContainsKey('sqlSecurityAlertPolicies')) { @($inventoryShaped['sqlSecurityAlertPolicies']) } else { @() }
+    $r['sqlEncryptionProtectorComplete'] = [bool]($inventoryShaped.ContainsKey('sqlEncryptionProtectorComplete') -and $inventoryShaped['sqlEncryptionProtectorComplete'])
+    $r['sqlEncryptionProtectorReason'] = if ($inventoryShaped.ContainsKey('sqlEncryptionProtectorReason')) { $inventoryShaped['sqlEncryptionProtectorReason'] } else { $notReadReason }
+    $r['sqlSecurityAlertPolicies'] = @(if ($inventoryShaped.ContainsKey('sqlSecurityAlertPolicies')) { $inventoryShaped['sqlSecurityAlertPolicies'] })
     $r['sqlSecurityAlertPoliciesMeasured'] = [bool]($inventoryShaped.ContainsKey('sqlSecurityAlertPoliciesMeasured') -and $inventoryShaped['sqlSecurityAlertPoliciesMeasured'])
-    $r['azureLocalUpdateSummaries'] = if ($inventoryShaped.ContainsKey('azureLocalUpdateSummaries')) { @($inventoryShaped['azureLocalUpdateSummaries']) } else { @() }
+    $r['sqlSecurityAlertPoliciesComplete'] = [bool]($inventoryShaped.ContainsKey('sqlSecurityAlertPoliciesComplete') -and $inventoryShaped['sqlSecurityAlertPoliciesComplete'])
+    $r['sqlSecurityAlertPoliciesReason'] = if ($inventoryShaped.ContainsKey('sqlSecurityAlertPoliciesReason')) { $inventoryShaped['sqlSecurityAlertPoliciesReason'] } else { $notReadReason }
+    $r['azureLocalUpdateSummaries'] = @(if ($inventoryShaped.ContainsKey('azureLocalUpdateSummaries')) { $inventoryShaped['azureLocalUpdateSummaries'] })
     $r['azureLocalUpdateSummariesMeasured'] = [bool]($inventoryShaped.ContainsKey('azureLocalUpdateSummariesMeasured') -and $inventoryShaped['azureLocalUpdateSummariesMeasured'])
-    $r['azureLocalSecuritySettings'] = if ($inventoryShaped.ContainsKey('azureLocalSecuritySettings')) { @($inventoryShaped['azureLocalSecuritySettings']) } else { @() }
+    $r['azureLocalUpdateSummariesComplete'] = [bool]($inventoryShaped.ContainsKey('azureLocalUpdateSummariesComplete') -and $inventoryShaped['azureLocalUpdateSummariesComplete'])
+    $r['azureLocalUpdateSummariesReason'] = if ($inventoryShaped.ContainsKey('azureLocalUpdateSummariesReason')) { $inventoryShaped['azureLocalUpdateSummariesReason'] } else { $notReadReason }
+    $r['azureLocalSecuritySettings'] = @(if ($inventoryShaped.ContainsKey('azureLocalSecuritySettings')) { $inventoryShaped['azureLocalSecuritySettings'] })
     $r['azureLocalSecuritySettingsMeasured'] = [bool]($inventoryShaped.ContainsKey('azureLocalSecuritySettingsMeasured') -and $inventoryShaped['azureLocalSecuritySettingsMeasured'])
-    $r['azureLocalArcSettings'] = if ($inventoryShaped.ContainsKey('azureLocalArcSettings')) { @($inventoryShaped['azureLocalArcSettings']) } else { @() }
+    $r['azureLocalSecuritySettingsComplete'] = [bool]($inventoryShaped.ContainsKey('azureLocalSecuritySettingsComplete') -and $inventoryShaped['azureLocalSecuritySettingsComplete'])
+    $r['azureLocalSecuritySettingsReason'] = if ($inventoryShaped.ContainsKey('azureLocalSecuritySettingsReason')) { $inventoryShaped['azureLocalSecuritySettingsReason'] } else { $notReadReason }
+    $r['azureLocalArcSettings'] = @(if ($inventoryShaped.ContainsKey('azureLocalArcSettings')) { $inventoryShaped['azureLocalArcSettings'] })
     $r['azureLocalArcSettingsMeasured'] = [bool]($inventoryShaped.ContainsKey('azureLocalArcSettingsMeasured') -and $inventoryShaped['azureLocalArcSettingsMeasured'])
-    $r['eventHubNetworkRuleSets'] = if ($inventoryShaped.ContainsKey('eventHubNetworkRuleSets')) { @($inventoryShaped['eventHubNetworkRuleSets']) } else { @() }
+    $r['azureLocalArcSettingsComplete'] = [bool]($inventoryShaped.ContainsKey('azureLocalArcSettingsComplete') -and $inventoryShaped['azureLocalArcSettingsComplete'])
+    $r['azureLocalArcSettingsReason'] = if ($inventoryShaped.ContainsKey('azureLocalArcSettingsReason')) { $inventoryShaped['azureLocalArcSettingsReason'] } else { $notReadReason }
+    $r['eventHubNetworkRuleSets'] = @(if ($inventoryShaped.ContainsKey('eventHubNetworkRuleSets')) { $inventoryShaped['eventHubNetworkRuleSets'] })
     $r['eventHubNetworkRuleSetsMeasured'] = [bool]($inventoryShaped.ContainsKey('eventHubNetworkRuleSetsMeasured') -and $inventoryShaped['eventHubNetworkRuleSetsMeasured'])
-    $r['eventHubAuthorization'] = if ($inventoryShaped.ContainsKey('eventHubAuthorization')) { @($inventoryShaped['eventHubAuthorization']) } else { @() }
+    $r['eventHubNetworkRuleSetsComplete'] = [bool]($inventoryShaped.ContainsKey('eventHubNetworkRuleSetsComplete') -and $inventoryShaped['eventHubNetworkRuleSetsComplete'])
+    $r['eventHubNetworkRuleSetsReason'] = if ($inventoryShaped.ContainsKey('eventHubNetworkRuleSetsReason')) { $inventoryShaped['eventHubNetworkRuleSetsReason'] } else { $notReadReason }
+    $r['eventHubAuthorization'] = @(if ($inventoryShaped.ContainsKey('eventHubAuthorization')) { $inventoryShaped['eventHubAuthorization'] })
     $r['eventHubAuthorizationMeasured'] = [bool]($inventoryShaped.ContainsKey('eventHubAuthorizationMeasured') -and $inventoryShaped['eventHubAuthorizationMeasured'])
-    $r['eventHubEntities'] = if ($inventoryShaped.ContainsKey('eventHubEntities')) { @($inventoryShaped['eventHubEntities']) } else { @() }
+    $r['eventHubAuthorizationComplete'] = [bool]($inventoryShaped.ContainsKey('eventHubAuthorizationComplete') -and $inventoryShaped['eventHubAuthorizationComplete'])
+    $r['eventHubAuthorizationReason'] = if ($inventoryShaped.ContainsKey('eventHubAuthorizationReason')) { $inventoryShaped['eventHubAuthorizationReason'] } else { $notReadReason }
+    $r['eventHubEntities'] = @(if ($inventoryShaped.ContainsKey('eventHubEntities')) { $inventoryShaped['eventHubEntities'] })
     $r['eventHubEntitiesMeasured'] = [bool]($inventoryShaped.ContainsKey('eventHubEntitiesMeasured') -and $inventoryShaped['eventHubEntitiesMeasured'])
-    $r['serviceBusNetworkRuleSets'] = if ($inventoryShaped.ContainsKey('serviceBusNetworkRuleSets')) { @($inventoryShaped['serviceBusNetworkRuleSets']) } else { @() }
+    $r['eventHubEntitiesComplete'] = [bool]($inventoryShaped.ContainsKey('eventHubEntitiesComplete') -and $inventoryShaped['eventHubEntitiesComplete'])
+    $r['eventHubEntitiesReason'] = if ($inventoryShaped.ContainsKey('eventHubEntitiesReason')) { $inventoryShaped['eventHubEntitiesReason'] } else { $notReadReason }
+    $r['serviceBusNetworkRuleSets'] = @(if ($inventoryShaped.ContainsKey('serviceBusNetworkRuleSets')) { $inventoryShaped['serviceBusNetworkRuleSets'] })
     $r['serviceBusNetworkRuleSetsMeasured'] = [bool]($inventoryShaped.ContainsKey('serviceBusNetworkRuleSetsMeasured') -and $inventoryShaped['serviceBusNetworkRuleSetsMeasured'])
-    $r['serviceBusAuthorization'] = if ($inventoryShaped.ContainsKey('serviceBusAuthorization')) { @($inventoryShaped['serviceBusAuthorization']) } else { @() }
+    $r['serviceBusNetworkRuleSetsComplete'] = [bool]($inventoryShaped.ContainsKey('serviceBusNetworkRuleSetsComplete') -and $inventoryShaped['serviceBusNetworkRuleSetsComplete'])
+    $r['serviceBusNetworkRuleSetsReason'] = if ($inventoryShaped.ContainsKey('serviceBusNetworkRuleSetsReason')) { $inventoryShaped['serviceBusNetworkRuleSetsReason'] } else { $notReadReason }
+    $r['serviceBusAuthorization'] = @(if ($inventoryShaped.ContainsKey('serviceBusAuthorization')) { $inventoryShaped['serviceBusAuthorization'] })
     $r['serviceBusAuthorizationMeasured'] = [bool]($inventoryShaped.ContainsKey('serviceBusAuthorizationMeasured') -and $inventoryShaped['serviceBusAuthorizationMeasured'])
-    $r['serviceBusQueues'] = if ($inventoryShaped.ContainsKey('serviceBusQueues')) { @($inventoryShaped['serviceBusQueues']) } else { @() }
+    $r['serviceBusAuthorizationComplete'] = [bool]($inventoryShaped.ContainsKey('serviceBusAuthorizationComplete') -and $inventoryShaped['serviceBusAuthorizationComplete'])
+    $r['serviceBusAuthorizationReason'] = if ($inventoryShaped.ContainsKey('serviceBusAuthorizationReason')) { $inventoryShaped['serviceBusAuthorizationReason'] } else { $notReadReason }
+    $r['serviceBusQueues'] = @(if ($inventoryShaped.ContainsKey('serviceBusQueues')) { $inventoryShaped['serviceBusQueues'] })
     $r['serviceBusQueuesMeasured'] = [bool]($inventoryShaped.ContainsKey('serviceBusQueuesMeasured') -and $inventoryShaped['serviceBusQueuesMeasured'])
-    $r['serviceBusTopics'] = if ($inventoryShaped.ContainsKey('serviceBusTopics')) { @($inventoryShaped['serviceBusTopics']) } else { @() }
+    $r['serviceBusQueuesComplete'] = [bool]($inventoryShaped.ContainsKey('serviceBusQueuesComplete') -and $inventoryShaped['serviceBusQueuesComplete'])
+    $r['serviceBusQueuesReason'] = if ($inventoryShaped.ContainsKey('serviceBusQueuesReason')) { $inventoryShaped['serviceBusQueuesReason'] } else { $notReadReason }
+    $r['serviceBusTopics'] = @(if ($inventoryShaped.ContainsKey('serviceBusTopics')) { $inventoryShaped['serviceBusTopics'] })
     $r['serviceBusTopicsMeasured'] = [bool]($inventoryShaped.ContainsKey('serviceBusTopicsMeasured') -and $inventoryShaped['serviceBusTopicsMeasured'])
-    $r['apimGlobalPolicy'] = if ($inventoryShaped.ContainsKey('apimGlobalPolicy')) { @($inventoryShaped['apimGlobalPolicy']) } else { @() }
+    $r['serviceBusTopicsComplete'] = [bool]($inventoryShaped.ContainsKey('serviceBusTopicsComplete') -and $inventoryShaped['serviceBusTopicsComplete'])
+    $r['serviceBusTopicsReason'] = if ($inventoryShaped.ContainsKey('serviceBusTopicsReason')) { $inventoryShaped['serviceBusTopicsReason'] } else { $notReadReason }
+    $r['apimGlobalPolicy'] = @(if ($inventoryShaped.ContainsKey('apimGlobalPolicy')) { $inventoryShaped['apimGlobalPolicy'] })
     $r['apimGlobalPolicyMeasured'] = [bool]($inventoryShaped.ContainsKey('apimGlobalPolicyMeasured') -and $inventoryShaped['apimGlobalPolicyMeasured'])
-    $r['apimApis'] = if ($inventoryShaped.ContainsKey('apimApis')) { @($inventoryShaped['apimApis']) } else { @() }
+    $r['apimGlobalPolicyComplete'] = [bool]($inventoryShaped.ContainsKey('apimGlobalPolicyComplete') -and $inventoryShaped['apimGlobalPolicyComplete'])
+    $r['apimGlobalPolicyReason'] = if ($inventoryShaped.ContainsKey('apimGlobalPolicyReason')) { $inventoryShaped['apimGlobalPolicyReason'] } else { $notReadReason }
+    $r['apimApis'] = @(if ($inventoryShaped.ContainsKey('apimApis')) { $inventoryShaped['apimApis'] })
     $r['apimApisMeasured'] = [bool]($inventoryShaped.ContainsKey('apimApisMeasured') -and $inventoryShaped['apimApisMeasured'])
-    $r['apimNamedValues'] = if ($inventoryShaped.ContainsKey('apimNamedValues')) { @($inventoryShaped['apimNamedValues']) } else { @() }
+    $r['apimApisComplete'] = [bool]($inventoryShaped.ContainsKey('apimApisComplete') -and $inventoryShaped['apimApisComplete'])
+    $r['apimApisReason'] = if ($inventoryShaped.ContainsKey('apimApisReason')) { $inventoryShaped['apimApisReason'] } else { $notReadReason }
+    $r['apimNamedValues'] = @(if ($inventoryShaped.ContainsKey('apimNamedValues')) { $inventoryShaped['apimNamedValues'] })
     $r['apimNamedValuesMeasured'] = [bool]($inventoryShaped.ContainsKey('apimNamedValuesMeasured') -and $inventoryShaped['apimNamedValuesMeasured'])
-    $r['webAppAuth'] = if ($inventoryShaped.ContainsKey('webAppAuth')) { @($inventoryShaped['webAppAuth']) } else { @() }
+    $r['apimNamedValuesComplete'] = [bool]($inventoryShaped.ContainsKey('apimNamedValuesComplete') -and $inventoryShaped['apimNamedValuesComplete'])
+    $r['apimNamedValuesReason'] = if ($inventoryShaped.ContainsKey('apimNamedValuesReason')) { $inventoryShaped['apimNamedValuesReason'] } else { $notReadReason }
+    $r['webAppAuth'] = @(if ($inventoryShaped.ContainsKey('webAppAuth')) { $inventoryShaped['webAppAuth'] })
     $r['webAppAuthMeasured'] = [bool]($inventoryShaped.ContainsKey('webAppAuthMeasured') -and $inventoryShaped['webAppAuthMeasured'])
+    $r['webAppAuthComplete'] = [bool]($inventoryShaped.ContainsKey('webAppAuthComplete') -and $inventoryShaped['webAppAuthComplete'])
+    $r['webAppAuthReason'] = if ($inventoryShaped.ContainsKey('webAppAuthReason')) { $inventoryShaped['webAppAuthReason'] } else { $notReadReason }
 
     # ---- firewall policy rule-collection group parsing (AB#400) ----
     # properties.ruleCollections is a nested dynamic array (rule collections -> rules)
@@ -4216,8 +4374,8 @@ resources
     # rather than a genuinely empty estate — surface a diagnostic hint instead of
     # silently handing an empty dataset to the assess/report layers.
     $totalRows = 0
-    # Only datasets count: a scalar flag such as diagnosticCoverageMeasured is not a returned row.
-    foreach ($k in $r.Keys) { if ($r[$k] -is [bool]) { continue }; $totalRows += @($r[$k]).Count }
+    # Only datasets count: a scalar flag such as diagnosticCoverageMeasured, and the sentence beside it (`...Reason`), is not a returned row.
+    foreach ($k in $r.Keys) { if ($null -eq $r[$k] -or $r[$k] -is [bool] -or $r[$k] -is [string]) { continue }; $totalRows += @($r[$k]).Count }
     if ($totalRows -eq 0) {
         $scopeHint = if ($ManagementGroupId) { "management group '$ManagementGroupId'" } else { 'the current subscription/tenant context' }
         Write-Warning ("Invoke-Collect: no resources were returned for any collected query, scoped to {0}. This usually means (1) the signed-in identity is missing the Reader role at that scope, (2) the wrong tenant/subscription is selected in the current Az context, (3) -ManagementGroupId points at an empty or inaccessible management group, or (4) -Categories filtered out every query that would otherwise have run — verify RBAC and scope before treating this as a genuinely empty estate." -f $scopeHint)
@@ -4407,6 +4565,9 @@ resources
         return $map
     }
 
+    if (-not (Get-Command Get-ScoutGovernanceReadSummary -ErrorAction SilentlyContinue)) {
+        . (Join-Path $PSScriptRoot 'Get-ScoutGovernanceReadSummary.ps1')
+    }
     $inventorySweepResults = @(
         if ($rawInventory -and $rawInventory.PSObject.Properties['Resources'] -and $rawInventory.Resources) {
             $rawInventory.Resources | Where-Object {
@@ -4561,17 +4722,40 @@ resources
             if (-not $defenderSweepMap.ContainsKey([string]$subscription.id)) { $subscription }
         }
     )
+    # Issue #104: every subscription must have ANSWERED for security.defenderPlans to count as complete. A subscription
+    # the inventory pass read but whose Defender pricing read was Unavailable, one the fallback sweep threw on, and one
+    # nobody read (an offline render) are all missing from the list -- the same shape as "this subscription has no plan".
+    $defenderFailed = 0
+    $defenderNotAsked = 0
+    $defenderOutcome = @{ Asked = 0; Failed = 0 }
     if ($defenderRemoteSubscriptions.Count -gt 0 -and -not $OfflineFromInventory) {
         try {
             if (-not (Get-Command Get-ScoutDefenderPlanSweep -ErrorAction SilentlyContinue)) {
                 . (Join-Path $PSScriptRoot 'Get-ScoutDefenderPlanSweep.ps1')
             }
-            $defenderPlans += @(Get-ScoutDefenderPlanSweep -Subscriptions $defenderRemoteSubscriptions)
+            $defenderSweepArguments = @{ Subscriptions = $defenderRemoteSubscriptions }
+            # Stand-ins written before this contract do not declare -Outcome; the call is then trusted when it did not throw.
+            if ((Get-Command Get-ScoutDefenderPlanSweep).Parameters.ContainsKey('Outcome')) { $defenderSweepArguments.Outcome = $defenderOutcome }
+            $defenderPlans += @(Get-ScoutDefenderPlanSweep @defenderSweepArguments)
+            $defenderFailed += [int]$defenderOutcome['Failed']
         }
         catch {
+            $defenderFailed += $defenderRemoteSubscriptions.Count
             Write-Warning "Invoke-Collect: the Defender plan sweep failed; security.defenderPlans will omit the affected subscriptions for this run: $($_.Exception.Message)"
         }
     }
+    # An offline render never asks: those subscriptions are UNREAD (the flag stays false and the reason says so), but nothing
+    # failed, so they are not a collection-health row.
+    elseif ($defenderRemoteSubscriptions.Count -gt 0) { $defenderNotAsked = $defenderRemoteSubscriptions.Count }
+    foreach ($defenderSweep in @($defenderSweepMap.Values)) {
+        $defenderPricingStatus = Get-ScoutSweepPropertyValue -Object (Get-ScoutSweepPropertyValue -Object (Get-ScoutSweepPropertyValue -Object $defenderSweep -Name 'properties') -Name 'CollectionStatus') -Name 'DefenderPricing'
+        if ($null -ne $defenderPricingStatus -and [string]$defenderPricingStatus -in @('Unavailable', 'Failed')) { $defenderFailed++ }
+    }
+    $defenderAsked = @($sweepSubscriptions).Count
+    $defenderSummary = Get-ScoutGovernanceReadSummary -Label 'Defender plans' -Unit 'subscription(s)' -Asked $defenderAsked -Failed ($defenderFailed + $defenderNotAsked) `
+        -NothingAskedReason 'Defender plans were not read: no subscription was available to read from.'
+    $r['defenderPlansComplete'] = [bool]$defenderSummary.Available
+    $r['defenderPlansReason'] = $defenderSummary.Reason
     $defenderPlans = @($defenderPlans | Where-Object { $_ } | Sort-Object subscriptionId, id, name)
 
     Write-Verbose ('Invoke-Collect: security/policy sweep reuse -- inventory sweeps={0}; policy fallback subscriptions={1}; Defender-plan fallback subscriptions={2}; offline={3}.' -f
@@ -4681,6 +4865,19 @@ resources
     # down again, which is the failure this replaces.
     foreach ($declaredKey in $q.Keys) {
         if (-not $r.ContainsKey($declaredKey)) { $r[$declaredKey] = @() }
+    }
+    # Issue #106 -- a dataset is ALWAYS an array. `$x = if (...) { @(one row) } else { @() }` unrolls a
+    # one-element array to a bare object (and an empty one to $null), which serialises as `{...}`
+    # instead of `[{...}]`; a rule's `[*]` or filter over it then matches nothing and a
+    # countEquals-0 rule reports a clean Pass. Seen live: a tenant with exactly one Front Door origin
+    # group passed the origin-redundancy check. Every typed dataset and every swept dataset (the
+    # keys with a `<name>Measured` companion) is normalised here, whatever produced it.
+    foreach ($datasetKey in @($r.Keys)) {
+        if (-not ($q.ContainsKey($datasetKey) -or $r.ContainsKey($datasetKey + 'Measured'))) { continue }
+        $datasetValue = $r[$datasetKey]
+        if ($datasetValue -is [bool] -or $datasetValue -is [string]) { continue }
+        if ($null -eq $datasetValue) { $r[$datasetKey] = @() }
+        elseif ($datasetValue -isnot [array]) { $r[$datasetKey] = @($datasetValue) }
     }
 
     # AB#7366 -- preserve a generic, control-plane-complete row for every object discovered by
@@ -4824,6 +5021,9 @@ resources
             maintenanceConfigurations = $r.maintenanceConfigurations
             # AB#7110 (Story AB#7059, Feature AB#7069, Epic AB#7099) -- Management plumbing.
             advisorScores = $r.advisorScores
+            # Issue #104: $true only when every subscription's Advisor-score GET answered (a failed read and "no score" are both an empty list).
+            advisorScoresComplete = [bool]$r['advisorScoresComplete']
+            advisorScoresReason = $r['advisorScoresReason']
             automationAccounts = $r.automationAccounts
             recoveryVaultBackupPolicies = $r.recoveryVaultBackupPolicies
             lighthouseDelegations = $r.lighthouseDelegations
@@ -4850,6 +5050,8 @@ resources
         # Pricing) and why.
         security      = [pscustomobject]@{
             defenderPlans = $defenderPlans
+            defenderPlansComplete = [bool]$r['defenderPlansComplete']
+            defenderPlansReason = $r['defenderPlansReason']
             wafPolicies = $r.wafPolicies
             ddosProtectionPlans = $r.ddosProtectionPlans
             applicationSecurityGroups = $r.applicationSecurityGroups
@@ -4863,6 +5065,9 @@ resources
         }
         governance    = [pscustomobject]@{
             managementGroups = @()
+            # Issue #104: set by Import-Governance, which is what reads management groups; false until it has.
+            managementGroupsAvailable = $false
+            managementGroupsReason = $governanceNotRead
             policyAssignments = $rawGovernance.policyAssignments
             # AB#7066: definitions BEHIND an assignment/initiative were never surfaced, only the
             # assignment itself -- see the extraction block above for the source and shape.
@@ -4871,6 +5076,21 @@ resources
             roleAssignments = $rawGovernance.roleAssignments
             budgets = $rawGovernance.budgets
             resourceLocks = $rawGovernance.resourceLocks
+            # Issue #104: $true only when EVERY read of the dataset answered; the Reason says how many did not. The rules
+            # gate on the flags and read NotAssessed. Import-Governance reuses all of this when `governanceRead` is $true.
+            policyAssignmentsAvailable = $rawGovernance.policyAssignmentsAvailable
+            policyAssignmentsReason = $rawGovernance.policyAssignmentsReason
+            roleAssignmentsAvailable = $rawGovernance.roleAssignmentsAvailable
+            roleAssignmentsReason = $rawGovernance.roleAssignmentsReason
+            budgetsAvailable = $rawGovernance.budgetsAvailable
+            budgetsReason = $rawGovernance.budgetsReason
+            resourceLocksAvailable = $rawGovernance.resourceLocksAvailable
+            resourceLocksReason = $rawGovernance.resourceLocksReason
+            governanceRead = $rawGovernance.governanceRead
+            policyDefinitionsComplete = [bool]$r['policyDefinitionsComplete']
+            policyDefinitionsReason = $r['policyDefinitionsReason']
+            policySetDefinitionsComplete = [bool]$r['policySetDefinitionsComplete']
+            policySetDefinitionsReason = $r['policySetDefinitionsReason']
             # Azure RBAC PIM -- read by Get-ScoutRbacScheduleDataset, no longer hard-coded empty.
             # The three flags are $true only when the read answered for EVERY subscription, and
             # the *Reason fields say why not; rules gate on the flags and read NotAssessed.
@@ -4891,6 +5111,8 @@ resources
         opsPosture    = [pscustomobject]@{
             diagnosticCoverage         = $r.diagnosticCoverage
             diagnosticCoverageMeasured = [bool]$r['diagnosticCoverageMeasured']
+            diagnosticCoverageComplete = [bool]$r['diagnosticCoverageComplete']
+            diagnosticCoverageReason = $r['diagnosticCoverageReason']
         }
         # AB#7064 (Story AB#7059, Feature AB#7069, Epic AB#7099) -- Monitor-native resources sit
         # under their own top-level key rather than being folded into `management`/`opsPosture`,
@@ -4935,12 +5157,18 @@ resources
                 # answered; read them with [bool] on the hashtable, never as a PSObject property.
                 blobServiceProperties = $r.blobServiceProperties
                 blobServicePropertiesMeasured = [bool]$r['blobServicePropertiesMeasured']
+                blobServicePropertiesComplete = [bool]$r['blobServicePropertiesComplete']
+                blobServicePropertiesReason = $r['blobServicePropertiesReason']
                 fileServiceProperties = $r.fileServiceProperties
                 fileServicePropertiesMeasured = [bool]$r['fileServicePropertiesMeasured']
+                fileServicePropertiesComplete = [bool]$r['fileServicePropertiesComplete']
+                fileServicePropertiesReason = $r['fileServicePropertiesReason']
                 # AB#9300 (depth wiring) -- one ARM GET per blob-capable storage account (lifecycle
                 # management policy), reduced to counts per account.
                 lifecyclePolicies = $r.lifecyclePolicies
                 lifecyclePoliciesMeasured = [bool]$r['lifecyclePoliciesMeasured']
+                lifecyclePoliciesComplete = [bool]$r['lifecyclePoliciesComplete']
+                lifecyclePoliciesReason = $r['lifecyclePoliciesReason']
             }
             databases    = [pscustomobject]@{
                 sqlDatabases = $r.sqlDatabases; sqlServers = $r.sqlServers
@@ -4964,23 +5192,41 @@ resources
                 # AB#9300 phase 4, batch 2 -- one ARM GET per SQL server / Redis Enterprise cluster.
                 sqlServerAuditing = $r.sqlServerAuditing
                 sqlServerAuditingMeasured = [bool]$r['sqlServerAuditingMeasured']
+                sqlServerAuditingComplete = [bool]$r['sqlServerAuditingComplete']
+                sqlServerAuditingReason = $r['sqlServerAuditingReason']
                 sqlFailoverGroups = $r.sqlFailoverGroups
                 sqlFailoverGroupsMeasured = [bool]$r['sqlFailoverGroupsMeasured']
+                sqlFailoverGroupsComplete = [bool]$r['sqlFailoverGroupsComplete']
+                sqlFailoverGroupsReason = $r['sqlFailoverGroupsReason']
                 redisEnterpriseDatabases = $r.redisEnterpriseDatabases
                 redisEnterpriseDatabasesMeasured = [bool]$r['redisEnterpriseDatabasesMeasured']
+                redisEnterpriseDatabasesComplete = [bool]$r['redisEnterpriseDatabasesComplete']
+                redisEnterpriseDatabasesReason = $r['redisEnterpriseDatabasesReason']
                 # AB#9300, 3.18.20 -- SQL database and server policies, one ARM GET per database or server.
                 sqlBackupShortTerm = $r.sqlBackupShortTerm
                 sqlBackupShortTermMeasured = [bool]$r['sqlBackupShortTermMeasured']
+                sqlBackupShortTermComplete = [bool]$r['sqlBackupShortTermComplete']
+                sqlBackupShortTermReason = $r['sqlBackupShortTermReason']
                 sqlBackupLongTerm = $r.sqlBackupLongTerm
                 sqlBackupLongTermMeasured = [bool]$r['sqlBackupLongTermMeasured']
+                sqlBackupLongTermComplete = [bool]$r['sqlBackupLongTermComplete']
+                sqlBackupLongTermReason = $r['sqlBackupLongTermReason']
                 sqlTde = $r.sqlTde
                 sqlTdeMeasured = [bool]$r['sqlTdeMeasured']
+                sqlTdeComplete = [bool]$r['sqlTdeComplete']
+                sqlTdeReason = $r['sqlTdeReason']
                 sqlFirewallRules = $r.sqlFirewallRules
                 sqlFirewallRulesMeasured = [bool]$r['sqlFirewallRulesMeasured']
+                sqlFirewallRulesComplete = [bool]$r['sqlFirewallRulesComplete']
+                sqlFirewallRulesReason = $r['sqlFirewallRulesReason']
                 sqlEncryptionProtector = $r.sqlEncryptionProtector
                 sqlEncryptionProtectorMeasured = [bool]$r['sqlEncryptionProtectorMeasured']
+                sqlEncryptionProtectorComplete = [bool]$r['sqlEncryptionProtectorComplete']
+                sqlEncryptionProtectorReason = $r['sqlEncryptionProtectorReason']
                 sqlSecurityAlertPolicies = $r.sqlSecurityAlertPolicies
                 sqlSecurityAlertPoliciesMeasured = [bool]$r['sqlSecurityAlertPoliciesMeasured']
+                sqlSecurityAlertPoliciesComplete = [bool]$r['sqlSecurityAlertPoliciesComplete']
+                sqlSecurityAlertPoliciesReason = $r['sqlSecurityAlertPoliciesReason']
             }
             web          = [pscustomobject]@{
                 webApps = $r.webApps
@@ -4988,11 +5234,17 @@ resources
                 # ftp and scm basic-auth policies.
                 webAppConfig = $r.webAppConfig
                 webAppConfigMeasured = [bool]$r['webAppConfigMeasured']
+                webAppConfigComplete = [bool]$r['webAppConfigComplete']
+                webAppConfigReason = $r['webAppConfigReason']
                 webAppBasicAuth = $r.webAppBasicAuth
                 webAppBasicAuthMeasured = [bool]$r['webAppBasicAuthMeasured']
+                webAppBasicAuthComplete = [bool]$r['webAppBasicAuthComplete']
+                webAppBasicAuthReason = $r['webAppBasicAuthReason']
                 # AB#9300, 3.18.20 -- App Service authentication (authsettingsV2, no secrets), one GET per web app.
                 webAppAuth = $r.webAppAuth
                 webAppAuthMeasured = [bool]$r['webAppAuthMeasured']
+                webAppAuthComplete = [bool]$r['webAppAuthComplete']
+                webAppAuthReason = $r['webAppAuthReason']
                 # AB#7110 -- Web plumbing.
                 appServiceCertificates = $r.appServiceCertificates
                 appServiceDomains = $r.appServiceDomains
@@ -5073,6 +5325,8 @@ resources
                 # "never asked Azure", and only the caller who set the switch knows which.
                 logicalNetworks = $r.logicalNetworks
                 arcSites = $r.arcSites
+                arcSitesComplete = [bool]$r['arcSitesComplete']
+                arcSitesReason = $r['arcSitesReason']
                 azureLocalVirtualMachineInstances = $r.azureLocalVirtualMachineInstances
                 # AB#7061 (Story AB#7059, Feature AB#7069, Epic AB#7099) -- Azure Local child
                 # resources. All nine are ordinary ARG-indexed types (see the $q declaration
@@ -5091,10 +5345,16 @@ resources
                 # AB#9300, 3.18.20 -- Azure Local cluster update summaries, security settings and Arc settings.
                 azureLocalUpdateSummaries = $r.azureLocalUpdateSummaries
                 azureLocalUpdateSummariesMeasured = [bool]$r['azureLocalUpdateSummariesMeasured']
+                azureLocalUpdateSummariesComplete = [bool]$r['azureLocalUpdateSummariesComplete']
+                azureLocalUpdateSummariesReason = $r['azureLocalUpdateSummariesReason']
                 azureLocalSecuritySettings = $r.azureLocalSecuritySettings
                 azureLocalSecuritySettingsMeasured = [bool]$r['azureLocalSecuritySettingsMeasured']
+                azureLocalSecuritySettingsComplete = [bool]$r['azureLocalSecuritySettingsComplete']
+                azureLocalSecuritySettingsReason = $r['azureLocalSecuritySettingsReason']
                 azureLocalArcSettings = $r.azureLocalArcSettings
                 azureLocalArcSettingsMeasured = [bool]$r['azureLocalArcSettingsMeasured']
+                azureLocalArcSettingsComplete = [bool]$r['azureLocalArcSettingsComplete']
+                azureLocalArcSettingsReason = $r['azureLocalArcSettingsReason']
             }
             # AB#9300, 3.18.19 -- the CHILDREN of Azure VMware Solution private clouds, which Resource
             # Graph does not index (the private clouds themselves are `compute.privateClouds`). Item
@@ -5104,30 +5364,56 @@ resources
             avs          = [pscustomobject]@{
                 clusters = $r.avsClusters
                 clustersMeasured = [bool]$r['avsClustersMeasured']
+                clustersComplete = [bool]$r['avsClustersComplete']
+                clustersReason = $r['avsClustersReason']
                 datastores = $r.avsDatastores
                 datastoresMeasured = [bool]$r['avsDatastoresMeasured']
+                datastoresComplete = [bool]$r['avsDatastoresComplete']
+                datastoresReason = $r['avsDatastoresReason']
                 placementPolicies = $r.avsPlacementPolicies
                 placementPoliciesMeasured = [bool]$r['avsPlacementPoliciesMeasured']
+                placementPoliciesComplete = [bool]$r['avsPlacementPoliciesComplete']
+                placementPoliciesReason = $r['avsPlacementPoliciesReason']
                 addons = $r.avsAddons
                 addonsMeasured = [bool]$r['avsAddonsMeasured']
+                addonsComplete = [bool]$r['avsAddonsComplete']
+                addonsReason = $r['avsAddonsReason']
                 globalReachConnections = $r.avsGlobalReachConnections
                 globalReachConnectionsMeasured = [bool]$r['avsGlobalReachConnectionsMeasured']
+                globalReachConnectionsComplete = [bool]$r['avsGlobalReachConnectionsComplete']
+                globalReachConnectionsReason = $r['avsGlobalReachConnectionsReason']
                 authorizations = $r.avsAuthorizations
                 authorizationsMeasured = [bool]$r['avsAuthorizationsMeasured']
+                authorizationsComplete = [bool]$r['avsAuthorizationsComplete']
+                authorizationsReason = $r['avsAuthorizationsReason']
                 cloudLinks = $r.avsCloudLinks
                 cloudLinksMeasured = [bool]$r['avsCloudLinksMeasured']
+                cloudLinksComplete = [bool]$r['avsCloudLinksComplete']
+                cloudLinksReason = $r['avsCloudLinksReason']
                 segments = $r.avsSegments
                 segmentsMeasured = [bool]$r['avsSegmentsMeasured']
+                segmentsComplete = [bool]$r['avsSegmentsComplete']
+                segmentsReason = $r['avsSegmentsReason']
                 dhcpConfigurations = $r.avsDhcpConfigurations
                 dhcpConfigurationsMeasured = [bool]$r['avsDhcpConfigurationsMeasured']
+                dhcpConfigurationsComplete = [bool]$r['avsDhcpConfigurationsComplete']
+                dhcpConfigurationsReason = $r['avsDhcpConfigurationsReason']
                 dnsServices = $r.avsDnsServices
                 dnsServicesMeasured = [bool]$r['avsDnsServicesMeasured']
+                dnsServicesComplete = [bool]$r['avsDnsServicesComplete']
+                dnsServicesReason = $r['avsDnsServicesReason']
                 gateways = $r.avsGateways
                 gatewaysMeasured = [bool]$r['avsGatewaysMeasured']
+                gatewaysComplete = [bool]$r['avsGatewaysComplete']
+                gatewaysReason = $r['avsGatewaysReason']
                 iscsiPaths = $r.avsIscsiPaths
                 iscsiPathsMeasured = [bool]$r['avsIscsiPathsMeasured']
+                iscsiPathsComplete = [bool]$r['avsIscsiPathsComplete']
+                iscsiPathsReason = $r['avsIscsiPathsReason']
                 maintenances = $r.avsMaintenances
                 maintenancesMeasured = [bool]$r['avsMaintenancesMeasured']
+                maintenancesComplete = [bool]$r['avsMaintenancesComplete']
+                maintenancesReason = $r['avsMaintenancesReason']
             }
             # AB#9300, 3.18.20 -- Azure Front Door Standard / Premium: the origin groups, origins, endpoints, routes,
             # custom domains and security policies of each profile (the profiles themselves are networking.cdnProfiles).
@@ -5136,16 +5422,28 @@ resources
             afd          = [pscustomobject]@{
                 originGroups = $r.afdOriginGroups
                 originGroupsMeasured = [bool]$r['afdOriginGroupsMeasured']
+                originGroupsComplete = [bool]$r['afdOriginGroupsComplete']
+                originGroupsReason = $r['afdOriginGroupsReason']
                 origins = $r.afdOrigins
                 originsMeasured = [bool]$r['afdOriginsMeasured']
+                originsComplete = [bool]$r['afdOriginsComplete']
+                originsReason = $r['afdOriginsReason']
                 endpoints = $r.afdEndpoints
                 endpointsMeasured = [bool]$r['afdEndpointsMeasured']
+                endpointsComplete = [bool]$r['afdEndpointsComplete']
+                endpointsReason = $r['afdEndpointsReason']
                 routes = $r.afdRoutes
                 routesMeasured = [bool]$r['afdRoutesMeasured']
+                routesComplete = [bool]$r['afdRoutesComplete']
+                routesReason = $r['afdRoutesReason']
                 customDomains = $r.afdCustomDomains
                 customDomainsMeasured = [bool]$r['afdCustomDomainsMeasured']
+                customDomainsComplete = [bool]$r['afdCustomDomainsComplete']
+                customDomainsReason = $r['afdCustomDomainsReason']
                 securityPolicies = $r.afdSecurityPolicies
                 securityPoliciesMeasured = [bool]$r['afdSecurityPoliciesMeasured']
+                securityPoliciesComplete = [bool]$r['afdSecurityPoliciesComplete']
+                securityPoliciesReason = $r['afdSecurityPoliciesReason']
             }
             integration  = [pscustomobject]@{
                 eventHubNamespaces = $r.eventHubNamespaces; apiManagement = $r.apiManagement
@@ -5155,28 +5453,50 @@ resources
                 # AB#9300 phase 4, batch 2 -- one ARM GET per non-Basic Event Hubs namespace.
                 eventHubGeoDr = $r.eventHubGeoDr
                 eventHubGeoDrMeasured = [bool]$r['eventHubGeoDrMeasured']
+                eventHubGeoDrComplete = [bool]$r['eventHubGeoDrComplete']
+                eventHubGeoDrReason = $r['eventHubGeoDrReason']
                 # AB#9300, 3.18.20 -- Event Hubs and Service Bus network rule sets, authorization rules and entities, and API
                 # Management's global policy, APIs and named values.
                 eventHubNetworkRuleSets = $r.eventHubNetworkRuleSets
                 eventHubNetworkRuleSetsMeasured = [bool]$r['eventHubNetworkRuleSetsMeasured']
+                eventHubNetworkRuleSetsComplete = [bool]$r['eventHubNetworkRuleSetsComplete']
+                eventHubNetworkRuleSetsReason = $r['eventHubNetworkRuleSetsReason']
                 eventHubAuthorization = $r.eventHubAuthorization
                 eventHubAuthorizationMeasured = [bool]$r['eventHubAuthorizationMeasured']
+                eventHubAuthorizationComplete = [bool]$r['eventHubAuthorizationComplete']
+                eventHubAuthorizationReason = $r['eventHubAuthorizationReason']
                 eventHubEntities = $r.eventHubEntities
                 eventHubEntitiesMeasured = [bool]$r['eventHubEntitiesMeasured']
+                eventHubEntitiesComplete = [bool]$r['eventHubEntitiesComplete']
+                eventHubEntitiesReason = $r['eventHubEntitiesReason']
                 serviceBusNetworkRuleSets = $r.serviceBusNetworkRuleSets
                 serviceBusNetworkRuleSetsMeasured = [bool]$r['serviceBusNetworkRuleSetsMeasured']
+                serviceBusNetworkRuleSetsComplete = [bool]$r['serviceBusNetworkRuleSetsComplete']
+                serviceBusNetworkRuleSetsReason = $r['serviceBusNetworkRuleSetsReason']
                 serviceBusAuthorization = $r.serviceBusAuthorization
                 serviceBusAuthorizationMeasured = [bool]$r['serviceBusAuthorizationMeasured']
+                serviceBusAuthorizationComplete = [bool]$r['serviceBusAuthorizationComplete']
+                serviceBusAuthorizationReason = $r['serviceBusAuthorizationReason']
                 serviceBusQueues = $r.serviceBusQueues
                 serviceBusQueuesMeasured = [bool]$r['serviceBusQueuesMeasured']
+                serviceBusQueuesComplete = [bool]$r['serviceBusQueuesComplete']
+                serviceBusQueuesReason = $r['serviceBusQueuesReason']
                 serviceBusTopics = $r.serviceBusTopics
                 serviceBusTopicsMeasured = [bool]$r['serviceBusTopicsMeasured']
+                serviceBusTopicsComplete = [bool]$r['serviceBusTopicsComplete']
+                serviceBusTopicsReason = $r['serviceBusTopicsReason']
                 apimGlobalPolicy = $r.apimGlobalPolicy
                 apimGlobalPolicyMeasured = [bool]$r['apimGlobalPolicyMeasured']
+                apimGlobalPolicyComplete = [bool]$r['apimGlobalPolicyComplete']
+                apimGlobalPolicyReason = $r['apimGlobalPolicyReason']
                 apimApis = $r.apimApis
                 apimApisMeasured = [bool]$r['apimApisMeasured']
+                apimApisComplete = [bool]$r['apimApisComplete']
+                apimApisReason = $r['apimApisReason']
                 apimNamedValues = $r.apimNamedValues
                 apimNamedValuesMeasured = [bool]$r['apimNamedValuesMeasured']
+                apimNamedValuesComplete = [bool]$r['apimNamedValuesComplete']
+                apimNamedValuesReason = $r['apimNamedValuesReason']
             }
             iot          = [pscustomobject]@{
                 iotHubs = $r.iotHubs; dpsInstances = $r.dpsInstances
@@ -5221,7 +5541,8 @@ resources
         # gets a well-formed, empty object rather than a missing key that throws under
         # StrictMode.
         finops        = [pscustomobject]@{
-            available = $false; costRows = @(); anomalies = @(); blockedSubscriptions = @()
+            available = $false; complete = $false; reason = 'Cost data was not read in this collect: no cost ingest ran.'
+            costRows = @(); anomalies = @(); blockedSubscriptions = @()
             reservations = $r.reservations; reservationRecommendations = @()
         }
         devops        = [pscustomobject]@{
@@ -5247,6 +5568,69 @@ resources
             collectionHealth = @($rawCollectionHealth)
         }
     }
+
+    # ---- issue #104: partly-read data in collection health, and the typed queries that did not answer -------------------
+    # One row per dataset that was asked about and not read in full: how many scopes were asked, answered and failed
+    # (counts and the dataset name -- never a resource name or an id) and what that does to the checks that read it. Status
+    # is 'Partial', never 'Unavailable': the rest of the collect is sound and must still score, and the provenance check on a
+    # saved collect refuses only Unavailable/Failed rows.
+    function New-ScoutPartialHealthRow {
+        param([string] $Dataset, [string] $Source, [int] $Asked, [int] $Answered, [int] $Failed, [string] $Reason)
+        [pscustomobject]@{
+            Dataset = $Dataset; Source = $Source; Operation = 'Read every scope'; Status = 'Partial'
+            Reason = $Reason; ScopesAsked = $Asked; ScopesAnswered = $Answered; ScopesFailed = $Failed
+            ResourceTypes = @(); Collectors = @()
+        }
+    }
+    $partialHealth = [System.Collections.Generic.List[object]]::new()
+    foreach ($sweepRecord in @($r['sweepCompleteness'])) {
+        if ($null -eq $sweepRecord -or $sweepRecord.Complete -or $sweepRecord.Asked -le 0) { continue }
+        if (($sweepRecord.Failed + $sweepRecord.NotApplicable + $sweepRecord.ViaUnread) -le 0) { continue }
+        $partialHealth.Add((New-ScoutPartialHealthRow -Dataset $sweepRecord.Dataset -Source 'Data completeness' -Asked $sweepRecord.Asked `
+                    -Answered $sweepRecord.Answered -Failed ($sweepRecord.Failed + $sweepRecord.NotApplicable) -Reason ([string]$sweepRecord.Reason)))
+    }
+    # The raw pass already wrote governance rows into its own collection health; only a collect that read governance
+    # another way (the typed path) needs them added here.
+    $governanceRowsSeen = @($rawCollectionHealth | Where-Object { $_.PSObject.Properties['Source'] -and [string]$_.Source -eq 'Data completeness' } |
+            ForEach-Object { [string]$_.Dataset })
+    foreach ($governanceRecord in @($rawGovernance.completeness)) {
+        if ($null -eq $governanceRecord -or $governanceRecord.Available -or $governanceRecord.Asked -le 0) { continue }
+        if ($governanceRowsSeen -contains [string]$governanceRecord.Label) { continue }
+        $partialHealth.Add((New-ScoutPartialHealthRow -Dataset ([string]$governanceRecord.Label) -Source 'Data completeness' -Asked $governanceRecord.Asked `
+                    -Answered $governanceRecord.Answered -Failed $governanceRecord.Failed -Reason ([string]$governanceRecord.Reason)))
+    }
+    if ($defenderFailed -gt 0) {
+        $partialHealth.Add((New-ScoutPartialHealthRow -Dataset 'Defender plans' -Source 'Data completeness' -Asked $defenderSummary.Asked `
+                    -Answered $defenderSummary.Answered -Failed $defenderSummary.Failed -Reason ([string]$defenderSummary.Reason)))
+    }
+
+    # The dataset paths a typed query feeds: every property in the collect whose name is the query key. A name that
+    # appears in two places (wafPolicies, applicationSecurityGroups) is listed at both.
+    function Get-ScoutCollectLeafPath {
+        param($Node, [string] $LeafName, [string] $Prefix = '', [int] $Depth = 0)
+        if ($null -eq $Node -or $Depth -gt 4 -or $Node -is [string] -or $Node -is [System.Collections.IEnumerable]) { return }
+        foreach ($property in $Node.PSObject.Properties) {
+            if ($property.Name -in @('_meta', 'discovery', 'entraResources', '_reportInventory')) { continue }
+            $childPath = if ($Prefix) { "$Prefix.$($property.Name)" } else { [string]$property.Name }
+            if ($property.Name -ieq $LeafName) { $childPath }
+            elseif ($property.Value -is [System.Management.Automation.PSCustomObject]) {
+                Get-ScoutCollectLeafPath -Node $property.Value -LeafName $LeafName -Prefix $childPath -Depth ($Depth + 1)
+            }
+        }
+    }
+    $failedQueryRecords = @(
+        foreach ($queryFailure in @($queryFailures | Group-Object Key | ForEach-Object { $_.Group | Select-Object -First 1 })) {
+            $leafPaths = @(Get-ScoutCollectLeafPath -Node $collect -LeafName ([string]$queryFailure.Key))
+            $partialHealth.Add((New-ScoutPartialHealthRow -Dataset ([string]$queryFailure.Key) -Source 'Resource Graph query' -Asked $queryFailure.Asked `
+                        -Answered ($queryFailure.Asked - $queryFailure.Failed) -Failed $queryFailure.Failed -Reason ([string]$queryFailure.Reason)))
+            [pscustomobject]@{
+                Key = [string]$queryFailure.Key; Paths = @($leafPaths); Asked = $queryFailure.Asked; Failed = $queryFailure.Failed
+                Reason = [string]$queryFailure.Reason
+            }
+        }
+    )
+    $collect._meta.collectionHealth = @($rawCollectionHealth) + @($partialHealth)
+    $collect._meta | Add-Member -NotePropertyName failedQueries -NotePropertyValue @($failedQueryRecords) -Force
 
     # ---- Advisor, from this function's own raw pass (issue #102) ----
     # Attached only when the raw pass was asked for it AND answered completely. Any 'Advisories'
