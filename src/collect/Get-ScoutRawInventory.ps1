@@ -689,12 +689,89 @@ function Get-ScoutRawInventory {
         return [bool]($Message -match '(?i)\b429\b' -or $Message -match '(?i)TooManyRequests' -or $Message -match '(?i)Throttled')
     }
 
+    # Smallest page the payload-too-large recovery halves down to before it starts splitting
+    # the subscription batch instead.
+    $argMinRecoveryPageSize = 50
+
+    function Get-ScoutArgErrorText {
+        <#
+        .SYNOPSIS
+            Every piece of text an ARG failure carries. The SDK's exception message is only
+            "Operation returned an invalid status code 'BadRequest'"; the actual error code
+            (for example ResponsePayloadTooLarge) lives in the response body / details.
+        #>
+        param([Parameter(Mandatory)] $ErrorRecord)
+        $parts = [System.Collections.Generic.List[string]]::new()
+        $ex = $ErrorRecord.Exception
+        $depth = 0
+        while ($null -ne $ex -and $depth -lt 6) {
+            $parts.Add([string]$ex.Message)
+            foreach ($name in 'Body', 'Response') {
+                $prop = $ex.PSObject.Properties[$name]
+                if ($null -eq $prop -or $null -eq $prop.Value) { continue }
+                if ($name -eq 'Response') {
+                    $content = $prop.Value.PSObject.Properties['Content']
+                    if ($null -ne $content -and $null -ne $content.Value) { $parts.Add([string]$content.Value) }
+                }
+                else {
+                    try { $parts.Add((ConvertTo-Json -InputObject $prop.Value -Depth 6 -Compress)) }
+                    catch { $parts.Add([string]$prop.Value) }
+                }
+            }
+            $ex = $ex.InnerException
+            $depth++
+        }
+        if ($null -ne $ErrorRecord.ErrorDetails -and $ErrorRecord.ErrorDetails.Message) {
+            $parts.Add([string]$ErrorRecord.ErrorDetails.Message)
+        }
+        return (($parts | Where-Object { $_ } | Select-Object -Unique) -join ' | ')
+    }
+
+    function Test-ScoutArgPayloadTooLarge {
+        param([string] $Text)
+        return [bool]($Text -match '(?i)ResponsePayloadTooLarge|response payload size (exceeded|is \d+)|exceeded the limit of 16777216')
+    }
+
+    function Register-ScoutRawArgFailure {
+        <#
+        .SYNOPSIS
+            Warn and record the collection-health entry for a table query that could not be read.
+        #>
+        param(
+            [string]   $LoopName,
+            [string[]] $Batch,
+            [string]   $ErrorText,
+            [string[]] $AffectedResourceTypes = @(),
+            [string]   $AffectedCollectorSource
+        )
+        Write-Warning "Get-ScoutRawInventory: '$LoopName' failed$(if ($Batch) { " for a batch of $(@($Batch).Count) subscription(s)" }) and was skipped: $ErrorText"
+        $healthTypes = @(
+            $AffectedResourceTypes |
+                Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } |
+                Sort-Object -Unique
+        )
+        $healthCollectors = @(Get-ScoutRawAffectedCollector -Source $AffectedCollectorSource -RequestedResourceTypes $healthTypes)
+        $healthKey = '{0}|{1}|{2}' -f $LoopName, ($healthTypes -join ','), ($healthCollectors -join ',')
+        if ($collectionHealthKeys.Add($healthKey)) {
+            $collectionHealth.Add([pscustomobject]@{
+                    Dataset       = $LoopName
+                    Status        = 'Unavailable'
+                    Reason        = $ErrorText
+                    ResourceTypes = $healthTypes
+                    Collectors    = $healthCollectors
+                })
+        }
+    }
+
     function Get-ScoutRawArgPage {
         <#
         .SYNOPSIS
             Fetch exactly one page, with a bounded, backoff retry for throttling. Returns
             $null (not a thrown error) when the page could not be fetched at all, so the
             caller can warn-and-skip without losing pages already collected (AB#5642).
+            When the response exceeds the 16 MB Resource Graph payload limit it returns a
+            marker object (AZSCPayloadTooLarge) instead: the caller owns the recovery
+            (smaller pages, then a split batch) because it must restart the batch cleanly.
         #>
         param(
             [Parameter(Mandatory)] [string]   $Query,
@@ -724,10 +801,9 @@ function Get-ScoutRawInventory {
             }
             catch {
                 $errText = $_.Exception.Message
-                if ($errText -match '(?i)ResponsePayloadTooLarge|response payload size exceeded' -and $effectivePageSize -gt 25) {
-                    $effectivePageSize = [Math]::Max(25, [Math]::Floor($effectivePageSize / 2))
-                    Write-Verbose "Get-ScoutRawInventory: '$LoopName' exceeded the ARG response payload limit -- retrying with page size $effectivePageSize."
-                    continue
+                $fullErrText = Get-ScoutArgErrorText -ErrorRecord $_
+                if (Test-ScoutArgPayloadTooLarge -Text $fullErrText) {
+                    return [pscustomobject]@{ AZSCPayloadTooLarge = $true; ErrorText = $fullErrText }
                 }
                 if ((Test-ScoutArgThrottled $errText) -and $throttleRetries -lt 3) {
                     $throttleRetries++
@@ -738,23 +814,7 @@ function Get-ScoutRawInventory {
                     Start-Sleep -Seconds 5
                     continue
                 }
-                Write-Warning "Get-ScoutRawInventory: '$LoopName' failed$(if ($Batch) { " for a batch of $($Batch.Count) subscription(s)" }) and was skipped: $errText"
-                $healthTypes = @(
-                    $AffectedResourceTypes |
-                        Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } |
-                        Sort-Object -Unique
-                )
-                $healthCollectors = @(Get-ScoutRawAffectedCollector -Source $AffectedCollectorSource -RequestedResourceTypes $healthTypes)
-                $healthKey = '{0}|{1}|{2}' -f $LoopName, ($healthTypes -join ','), ($healthCollectors -join ',')
-                if ($collectionHealthKeys.Add($healthKey)) {
-                    $collectionHealth.Add([pscustomobject]@{
-                            Dataset       = $LoopName
-                            Status        = 'Unavailable'
-                            Reason        = $errText
-                            ResourceTypes = $healthTypes
-                            Collectors     = $healthCollectors
-                        })
-                }
+                Register-ScoutRawArgFailure -LoopName $LoopName -Batch $Batch -ErrorText $errText -AffectedResourceTypes $AffectedResourceTypes -AffectedCollectorSource $AffectedCollectorSource
                 return $null
             }
         }
@@ -779,12 +839,51 @@ function Get-ScoutRawInventory {
         $startedAt = Get-Date
         $failed = $false
         $skipToken = $null
-        do {
-            $page = Get-ScoutRawArgPage -Query $Query -Batch $Batch -SkipToken $skipToken -LoopName $LoopName -AffectedResourceTypes $AffectedResourceTypes -AffectedCollectorSource $AffectedCollectorSource -PageSize $PageSize
-            if ($null -eq $page) { $failed = $true; break }
-            foreach ($row in @($page)) { $rows.Add($row) }
-            $skipToken = if ($page -and $page.PSObject.Properties['SkipToken']) { $page.SkipToken } else { $null }
-        } while ($skipToken)
+        $currentPageSize = $PageSize
+        $splitRows = $null
+        # Payload-too-large recovery (response over the 16 MB Resource Graph limit): restart
+        # this batch from page one with half the page size, down to the floor; at the floor
+        # split the subscription batch in halves and read each half the same way. Restarting
+        # (rows discarded, no SkipToken carried over) keeps the result free of duplicates and
+        # gaps; split halves cover disjoint subscriptions, so their rows never overlap.
+        while ($true) {
+            $rows.Clear()
+            $failed = $false
+            $skipToken = $null
+            $restart = $false
+            do {
+                $page = Get-ScoutRawArgPage -Query $Query -Batch $Batch -SkipToken $skipToken -LoopName $LoopName -AffectedResourceTypes $AffectedResourceTypes -AffectedCollectorSource $AffectedCollectorSource -PageSize $currentPageSize
+                if ($null -eq $page) { $failed = $true; break }
+                if ($page.PSObject.Properties['AZSCPayloadTooLarge']) {
+                    if ($currentPageSize -gt $argMinRecoveryPageSize) {
+                        $currentPageSize = [Math]::Max($argMinRecoveryPageSize, [int][Math]::Floor($currentPageSize / 2))
+                        Write-Verbose "Get-ScoutRawInventory: '$LoopName' exceeded the ARG response payload limit -- restarting with page size $currentPageSize."
+                        $restart = $true
+                    }
+                    elseif ($null -ne $Batch -and @($Batch).Count -gt 1) {
+                        $mid = [int][Math]::Floor(@($Batch).Count / 2)
+                        Write-Verbose "Get-ScoutRawInventory: '$LoopName' still exceeds the ARG response payload limit at page size $currentPageSize -- splitting $(@($Batch).Count) subscription(s) into $mid and $(@($Batch).Count - $mid)."
+                        $splitRows = [System.Collections.Generic.List[object]]::new()
+                        $halves = [System.Collections.Generic.List[string[]]]::new()
+                        $halves.Add([string[]]@($Batch[0..($mid - 1)]))
+                        $halves.Add([string[]]@($Batch[$mid..(@($Batch).Count - 1)]))
+                        foreach ($half in $halves) {
+                            foreach ($row in (Invoke-ScoutRawArgQuery -Query $Query -Batch $half -LoopName $LoopName -AffectedResourceTypes $AffectedResourceTypes -AffectedCollectorSource $AffectedCollectorSource -PageSize $currentPageSize)) { $splitRows.Add($row) }
+                        }
+                    }
+                    else {
+                        Register-ScoutRawArgFailure -LoopName $LoopName -Batch $Batch -ErrorText $page.ErrorText -AffectedResourceTypes $AffectedResourceTypes -AffectedCollectorSource $AffectedCollectorSource
+                        $failed = $true
+                    }
+                    break
+                }
+                foreach ($row in @($page)) { $rows.Add($row) }
+                $skipToken = if ($page -and $page.PSObject.Properties['SkipToken']) { $page.SkipToken } else { $null }
+            } while ($skipToken)
+            if (-not $restart) { break }
+        }
+        # The halves recorded their own source operations; do not log the parent batch twice.
+        if ($null -ne $splitRows) { return , @($splitRows) }
         $sourceOperations.Add([pscustomobject][ordered]@{
                 Source        = 'Azure Resource Graph'
                 Dataset       = $LoopName

@@ -21,8 +21,8 @@ Describe 'Sentinel ingestion evidence' {
         }
         function global:Get-AzAccessToken { param($ResourceUrl,[switch]$AsSecureString,$ErrorAction) $null=$ResourceUrl,$AsSecureString,$ErrorAction; [pscustomobject]@{Token=[securestring]::new()} }
         function global:Invoke-RestMethod {
-            param($Uri,$Method,$Authentication,$Token,$ContentType,$Body,$ErrorAction)
-            $null=$Uri,$Method,$Authentication,$Token,$ContentType,$Body,$ErrorAction
+            param($Uri,$Method,$Authentication,$Token,$ContentType,$Body,$TimeoutSec,$ErrorAction)
+            $null=$Uri,$Method,$Authentication,$Token,$ContentType,$Body,$TimeoutSec,$ErrorAction
             '{"tables":[{"columns":[{"name":"TableName"},{"name":"LastRecord"},{"name":"Count"}],"rows":[["SigninLogs","2026-08-15T00:00:00Z",42]]}]}' | ConvertFrom-Json
         }
     }

@@ -145,6 +145,7 @@ function Get-ScoutSubscriptionSecurityPolicySweep {
     function Invoke-ScoutDefenderPricingDataset {
         param(
             [Parameter(Mandatory)][string] $SubscriptionName,
+            [Parameter(Mandatory)][string] $SubscriptionId,
             # Rows the concurrent prefetch already read without any error.
             [AllowNull()] $Prefetched
         )
@@ -159,7 +160,14 @@ function Get-ScoutSubscriptionSecurityPolicySweep {
         $pricingErrors = @()
         $pricingData = @()
         try {
-            $pricingData = @(Get-AzSecurityPricing -ErrorAction SilentlyContinue -ErrorVariable +pricingErrors)
+            if ($cmdAvailable['Get-AzSecurityPricing']) {
+                $pricingData = @(Get-AzSecurityPricing -ErrorAction SilentlyContinue -ErrorVariable +pricingErrors)
+            }
+            else {
+                # Az.Security is not installed: read the same list through ARM. A failure is
+                # classified below exactly like a cmdlet failure (provider registration etc.).
+                $pricingData = @(Get-ScoutDefenderPricingRest -SubscriptionId $SubscriptionId)
+            }
         }
         catch {
             $pricingErrors += $_
@@ -268,6 +276,10 @@ function Get-ScoutSubscriptionSecurityPolicySweep {
     function Get-ScoutDefenderAlerts {
         param([Parameter(Mandatory)][string]$SubscriptionId)
 
+        if (-not $cmdAvailable['Get-AzSecurityAlert']) {
+            return @(Invoke-ScoutDefenderAlertRestFallback -SubscriptionId $SubscriptionId)
+        }
+
         try {
             return @(Get-AzSecurityAlert -ErrorAction Stop)
         }
@@ -355,6 +367,10 @@ function Get-ScoutSubscriptionSecurityPolicySweep {
             [Parameter(Mandatory)][string]$SubscriptionId
         )
 
+        if (-not $cmdAvailable['Get-AzSecurityAssessment']) {
+            return @(Invoke-ScoutDefenderAssessmentRestFallback -SubscriptionId $SubscriptionId)
+        }
+
         # Az.Security can surface an HttpClient.Timeout after 100 seconds even though the
         # documented list endpoint remains healthy. Suppress the raw cmdlet error record, retain
         # its message for classification, and fall back only for client-side timeout/null failures.
@@ -374,6 +390,256 @@ function Get-ScoutSubscriptionSecurityPolicySweep {
 
         Write-Verbose 'Get-AzSecurityAssessment failed inside Az.Security; using the documented Defender for Cloud assessments REST endpoint.'
         return @(Invoke-ScoutDefenderAssessmentRestFallback -SubscriptionId $SubscriptionId)
+    }
+
+    # --- ARM REST readers for datasets whose Az cmdlet is not installed -------------------------
+    # Az.Security, Az.Monitor and Az.PolicyInsights are optional (not in RequiredModules). When a
+    # cmdlet is missing the same data is read, read-only, through Invoke-AzRestMethod
+    # (Az.Accounts) and projected to the property names the cmdlet objects carry, so every
+    # downstream collector keeps working unchanged.
+
+    function Get-ScoutRestValue {
+        param($Object, [Parameter(Mandatory)][string]$Name)
+        if ($null -eq $Object) { return $null }
+        $property = $Object.PSObject.Properties[$Name]
+        if ($null -eq $property) { return $null }
+        return $property.Value
+    }
+
+    function Invoke-ScoutSweepRestList {
+        param(
+            [Parameter(Mandatory)][string]$Path,
+            [ValidateSet('GET', 'POST')][string]$Method = 'GET',
+            [Parameter(Mandatory)][string]$Label
+        )
+
+        $rows = [System.Collections.Generic.List[object]]::new()
+        $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+        $next = $Path
+        do {
+            if (-not $seen.Add($next)) { throw "$Label REST read returned a repeating nextLink." }
+            # Non-success responses are thrown with the service body so the surrounding dataset
+            # boundary classifies the real error (provider registration, free tier, 403, 5xx).
+            $response = Invoke-AzRestMethod -Path $next -Method $Method -ErrorAction Stop
+            if ($null -eq $response) { throw "$Label REST read returned no response." }
+
+            $statusProperty = $response.PSObject.Properties['StatusCode']
+            if ($null -ne $statusProperty) {
+                $statusCode = [int]$statusProperty.Value
+                if ($statusCode -lt 200 -or $statusCode -ge 300) {
+                    $responseContent = $response.PSObject.Properties['Content']
+                    $responseText = if ($null -ne $responseContent) { [string]$responseContent.Value } else { '' }
+                    throw "$Label REST read returned HTTP $statusCode. $responseText"
+                }
+            }
+
+            $contentProperty = $response.PSObject.Properties['Content']
+            $content = if ($null -ne $contentProperty) { $contentProperty.Value } else { $response }
+            if ($content -is [System.Collections.IDictionary]) { $content = $content | ConvertTo-Json -Depth 20 | ConvertFrom-Json }
+            if ($content -is [string]) {
+                if ([string]::IsNullOrWhiteSpace($content)) { $content = [pscustomobject]@{ value = @() } }
+                else { $content = $content | ConvertFrom-Json }
+            }
+            if ($null -eq $content) { $content = [pscustomobject]@{ value = @() } }
+
+            foreach ($row in @(Get-ScoutRestValue -Object $content -Name 'value')) {
+                if ($null -ne $row) { $rows.Add($row) }
+            }
+
+            $link = Get-ScoutRestValue -Object $content -Name 'nextLink'
+            if ([string]::IsNullOrWhiteSpace([string]$link)) { $link = Get-ScoutRestValue -Object $content -Name '@odata.nextLink' }
+            $next = $null
+            if (-not [string]::IsNullOrWhiteSpace([string]$link)) {
+                # Invoke-AzRestMethod -Path wants a relative path; ARM nextLinks are absolute.
+                $next = if ([string]$link -match '^(?i)https?://') { ([uri][string]$link).PathAndQuery } else { [string]$link }
+            }
+        } while (-not [string]::IsNullOrWhiteSpace($next))
+
+        return $rows.ToArray()
+    }
+
+    function Get-ScoutDefenderPricingRest {
+        param([Parameter(Mandatory)][string]$SubscriptionId)
+        foreach ($item in @(Invoke-ScoutSweepRestList -Label 'Defender pricing' -Path "/subscriptions/$SubscriptionId/providers/Microsoft.Security/pricings?api-version=2024-01-01")) {
+            $properties = Get-ScoutRestValue -Object $item -Name 'properties'
+            $trialRaw = Get-ScoutRestValue -Object $properties -Name 'freeTrialRemainingTime'
+            $trial = $null
+            if ($trialRaw -is [timespan]) { $trial = $trialRaw }
+            elseif (-not [string]::IsNullOrWhiteSpace([string]$trialRaw)) {
+                # ISO 8601 duration, for example P30D. Cmdlet objects expose a [timespan].
+                try { $trial = [System.Xml.XmlConvert]::ToTimeSpan([string]$trialRaw) } catch { $trial = $null }
+            }
+            $extensions = @(foreach ($extension in @(Get-ScoutRestValue -Object $properties -Name 'extensions')) {
+                    if ($null -eq $extension) { continue }
+                    [pscustomobject]@{
+                        Name                         = Get-ScoutRestValue -Object $extension -Name 'name'
+                        IsEnabled                    = Get-ScoutRestValue -Object $extension -Name 'isEnabled'
+                        AdditionalExtensionProperties = Get-ScoutRestValue -Object $extension -Name 'additionalExtensionProperties'
+                        OperationStatus              = Get-ScoutRestValue -Object $extension -Name 'operationStatus'
+                    }
+                })
+            [pscustomobject]@{
+                Id                     = Get-ScoutRestValue -Object $item -Name 'id'
+                Name                   = Get-ScoutRestValue -Object $item -Name 'name'
+                Type                   = Get-ScoutRestValue -Object $item -Name 'type'
+                PricingTier            = Get-ScoutRestValue -Object $properties -Name 'pricingTier'
+                SubPlan                = Get-ScoutRestValue -Object $properties -Name 'subPlan'
+                FreeTrialRemainingTime = $trial
+                Deprecated             = Get-ScoutRestValue -Object $properties -Name 'deprecated'
+                ReplacedBy             = @(@(Get-ScoutRestValue -Object $properties -Name 'replacedBy') | Where-Object { $null -ne $_ })
+                Extensions             = $extensions
+            }
+        }
+    }
+
+    function Get-ScoutSecureScoreRest {
+        param([Parameter(Mandatory)][string]$SubscriptionId)
+        foreach ($item in @(Invoke-ScoutSweepRestList -Label 'Defender secure scores' -Path "/subscriptions/$SubscriptionId/providers/Microsoft.Security/secureScores?api-version=2020-01-01")) {
+            $properties = Get-ScoutRestValue -Object $item -Name 'properties'
+            $score = Get-ScoutRestValue -Object $properties -Name 'score'
+            [pscustomobject]@{
+                Id           = Get-ScoutRestValue -Object $item -Name 'id'
+                Name         = Get-ScoutRestValue -Object $item -Name 'name'
+                Type         = Get-ScoutRestValue -Object $item -Name 'type'
+                DisplayName  = Get-ScoutRestValue -Object $properties -Name 'displayName'
+                MaxScore     = Get-ScoutRestValue -Object $score -Name 'max'
+                CurrentScore = Get-ScoutRestValue -Object $score -Name 'current'
+                Percentage   = Get-ScoutRestValue -Object $score -Name 'percentage'
+                Weight       = Get-ScoutRestValue -Object $properties -Name 'weight'
+                Score        = $score
+            }
+        }
+    }
+
+    function Get-ScoutSecureScoreControlRest {
+        param([Parameter(Mandatory)][string]$SubscriptionId)
+        # $expand=definition adds the assessment definitions each control groups; the Defender
+        # derived-evidence step uses them to attach a control to an unhealthy assessment.
+        $path = "/subscriptions/$SubscriptionId/providers/Microsoft.Security/secureScoreControls?api-version=2020-01-01&`$expand=definition"
+        foreach ($item in @(Invoke-ScoutSweepRestList -Label 'Defender secure score controls' -Path $path)) {
+            $properties = Get-ScoutRestValue -Object $item -Name 'properties'
+            $score = Get-ScoutRestValue -Object $properties -Name 'score'
+            $definition = Get-ScoutRestValue -Object $properties -Name 'definition'
+            $definitionProperties = Get-ScoutRestValue -Object $definition -Name 'properties'
+            $assessmentDefinitions = @(foreach ($link in @(Get-ScoutRestValue -Object $definitionProperties -Name 'assessmentDefinitions')) {
+                    if ($null -ne $link) { [pscustomobject]@{ Id = Get-ScoutRestValue -Object $link -Name 'id' } }
+                })
+            [pscustomobject]@{
+                Id                         = Get-ScoutRestValue -Object $item -Name 'id'
+                Name                       = Get-ScoutRestValue -Object $item -Name 'name'
+                Type                       = Get-ScoutRestValue -Object $item -Name 'type'
+                DisplayName                = Get-ScoutRestValue -Object $properties -Name 'displayName'
+                MaxScore                   = Get-ScoutRestValue -Object $score -Name 'max'
+                CurrentScore               = Get-ScoutRestValue -Object $score -Name 'current'
+                Percentage                 = Get-ScoutRestValue -Object $score -Name 'percentage'
+                Weight                     = Get-ScoutRestValue -Object $properties -Name 'weight'
+                HealthyResourceCount       = Get-ScoutRestValue -Object $properties -Name 'healthyResourceCount'
+                UnhealthyResourceCount     = Get-ScoutRestValue -Object $properties -Name 'unhealthyResourceCount'
+                NotApplicableResourceCount = Get-ScoutRestValue -Object $properties -Name 'notApplicableResourceCount'
+                Score                      = $score
+                Definition                 = [pscustomobject]@{
+                    Id                    = Get-ScoutRestValue -Object $definition -Name 'id'
+                    Name                  = Get-ScoutRestValue -Object $definition -Name 'name'
+                    DisplayName           = Get-ScoutRestValue -Object $definitionProperties -Name 'displayName'
+                    MaxScore              = Get-ScoutRestValue -Object $definitionProperties -Name 'maxScore'
+                    AssessmentDefinitions = $assessmentDefinitions
+                }
+            }
+        }
+    }
+
+    function Get-ScoutRegulatoryComplianceStandardRest {
+        param([Parameter(Mandatory)][string]$SubscriptionId)
+        foreach ($item in @(Invoke-ScoutSweepRestList -Label 'Defender regulatory compliance' -Path "/subscriptions/$SubscriptionId/providers/Microsoft.Security/regulatoryComplianceStandards?api-version=2019-01-01-preview")) {
+            $properties = Get-ScoutRestValue -Object $item -Name 'properties'
+            [pscustomobject]@{
+                Id                  = Get-ScoutRestValue -Object $item -Name 'id'
+                Name                = Get-ScoutRestValue -Object $item -Name 'name'
+                Type                = Get-ScoutRestValue -Object $item -Name 'type'
+                State               = Get-ScoutRestValue -Object $properties -Name 'state'
+                PassedControls      = Get-ScoutRestValue -Object $properties -Name 'passedControls'
+                FailedControls      = Get-ScoutRestValue -Object $properties -Name 'failedControls'
+                SkippedControls     = Get-ScoutRestValue -Object $properties -Name 'skippedControls'
+                UnsupportedControls = Get-ScoutRestValue -Object $properties -Name 'unsupportedControls'
+            }
+        }
+    }
+
+    function Get-ScoutDiagnosticSettingRest {
+        param([Parameter(Mandatory)][string]$SubscriptionId)
+        foreach ($item in @(Invoke-ScoutSweepRestList -Label 'Subscription diagnostic settings' -Path "/subscriptions/$SubscriptionId/providers/Microsoft.Insights/diagnosticSettings?api-version=2021-05-01-preview")) {
+            $properties = Get-ScoutRestValue -Object $item -Name 'properties'
+            $logs = @(foreach ($log in @(Get-ScoutRestValue -Object $properties -Name 'logs')) {
+                    if ($null -eq $log) { continue }
+                    $retention = Get-ScoutRestValue -Object $log -Name 'retentionPolicy'
+                    [pscustomobject]@{
+                        Category        = Get-ScoutRestValue -Object $log -Name 'category'
+                        CategoryGroup   = Get-ScoutRestValue -Object $log -Name 'categoryGroup'
+                        Enabled         = Get-ScoutRestValue -Object $log -Name 'enabled'
+                        # Subscription settings carry no retention policy; give consumers the
+                        # same (disabled, 0 days) shape the cmdlet returns.
+                        RetentionPolicy = if ($null -ne $retention) {
+                            [pscustomobject]@{ Enabled = Get-ScoutRestValue -Object $retention -Name 'enabled'; Days = Get-ScoutRestValue -Object $retention -Name 'days' }
+                        }
+                        else { [pscustomobject]@{ Enabled = $false; Days = 0 } }
+                    }
+                })
+            [pscustomobject]@{
+                Id                          = Get-ScoutRestValue -Object $item -Name 'id'
+                Name                        = Get-ScoutRestValue -Object $item -Name 'name'
+                Type                        = Get-ScoutRestValue -Object $item -Name 'type'
+                StorageAccountId            = Get-ScoutRestValue -Object $properties -Name 'storageAccountId'
+                ServiceBusRuleId            = Get-ScoutRestValue -Object $properties -Name 'serviceBusRuleId'
+                EventHubName                = Get-ScoutRestValue -Object $properties -Name 'eventHubName'
+                EventHubAuthorizationRuleId = Get-ScoutRestValue -Object $properties -Name 'eventHubAuthorizationRuleId'
+                WorkspaceId                 = Get-ScoutRestValue -Object $properties -Name 'workspaceId'
+                MarketplacePartnerId        = Get-ScoutRestValue -Object $properties -Name 'marketplacePartnerId'
+                Logs                        = $logs
+                ResourceId                  = "/subscriptions/$SubscriptionId"
+            }
+        }
+    }
+
+    function Get-ScoutPolicyStateRest {
+        param([Parameter(Mandatory)][string]$SubscriptionId)
+        $path = "/subscriptions/$SubscriptionId/providers/Microsoft.PolicyInsights/policyStates/latest/queryResults?api-version=2019-10-01"
+        foreach ($item in @(Invoke-ScoutSweepRestList -Label 'Policy states' -Method POST -Path $path)) {
+            # The REST row is flat camelCase (policyAssignmentName, complianceState, ...); the
+            # Get-AzPolicyState object carries the same names in PascalCase. @odata.* annotations
+            # are transport metadata and are dropped.
+            $row = [ordered]@{}
+            foreach ($property in $item.PSObject.Properties) {
+                if ($property.Name.StartsWith('@')) { continue }
+                $name = $property.Name.Substring(0, 1).ToUpperInvariant() + $property.Name.Substring(1)
+                $row[$name] = $property.Value
+            }
+            [pscustomobject]$row
+        }
+    }
+
+    # Detect the optional cmdlets once per sweep (not per subscription) and warn once.
+    $optionalCommands = @(
+        [pscustomobject]@{ Command = 'Get-AzSecurityAlert'; Module = 'Az.Security'; Dataset = 'DefenderAlerts' }
+        [pscustomobject]@{ Command = 'Get-AzSecurityAssessment'; Module = 'Az.Security'; Dataset = 'DefenderAssessments' }
+        [pscustomobject]@{ Command = 'Get-AzSecurityPricing'; Module = 'Az.Security'; Dataset = 'DefenderPricing' }
+        [pscustomobject]@{ Command = 'Get-AzSecuritySecureScore'; Module = 'Az.Security'; Dataset = 'DefenderSecureScores' }
+        [pscustomobject]@{ Command = 'Get-AzSecuritySecureScoreControl'; Module = 'Az.Security'; Dataset = 'DefenderSecureScoreControls' }
+        [pscustomobject]@{ Command = 'Get-AzRegulatoryComplianceStandard'; Module = 'Az.Security'; Dataset = 'DefenderRegulatoryStandards' }
+        [pscustomobject]@{ Command = 'Get-AzDiagnosticSetting'; Module = 'Az.Monitor'; Dataset = 'SubscriptionDiagnosticSettings' }
+        [pscustomobject]@{ Command = 'Get-AzPolicyState'; Module = 'Az.PolicyInsights'; Dataset = 'PolicyComplianceStates' }
+    )
+    $cmdAvailable = @{}
+    foreach ($optionalCommand in $optionalCommands) {
+        $cmdAvailable[$optionalCommand.Command] = $null -ne (Get-Command -Name $optionalCommand.Command -ErrorAction SilentlyContinue)
+    }
+    $missingCommands = @($optionalCommands | Where-Object { -not $cmdAvailable[$_.Command] })
+    if ($missingCommands.Count -gt 0) {
+        $missingSummary = @(foreach ($group in ($missingCommands | Group-Object -Property Module)) {
+                '{0} (datasets: {1})' -f $group.Name, (@($group.Group | ForEach-Object { $_.Dataset }) -join ', ')
+            }) -join '; '
+        Write-Warning ("Get-ScoutSubscriptionSecurityPolicySweep: optional Azure module(s) not installed: $missingSummary. " +
+            'The same data is read read-only through ARM REST (Invoke-AzRestMethod) instead, so no dataset is lost. ' +
+            'Install the module(s) to use the native cmdlets.')
     }
 
     $originalContext = try {
@@ -489,7 +755,12 @@ function Get-ScoutSubscriptionSecurityPolicySweep {
             $policyCommand.CommandType -eq 'Cmdlet' -or
             ($policyCommand.CommandType -eq 'Function' -and [string]$policyCommand.ModuleName -eq 'Az.PolicyInsights'))
         if (-not $isRealPolicyCommand) {
-            Write-Verbose 'Get-ScoutSubscriptionSecurityPolicySweep: policy-state prefetch skipped, Get-AzPolicyState is not the Az.PolicyInsights command (a test stand-in); every subscription is read in the per-subscription pass.'
+            if ($null -eq $policyCommand) {
+                Write-Verbose 'Get-ScoutSubscriptionSecurityPolicySweep: policy-state prefetch skipped, the Az.PolicyInsights module is not installed; every subscription is read through ARM REST in the per-subscription pass.'
+            }
+            else {
+                Write-Verbose 'Get-ScoutSubscriptionSecurityPolicySweep: policy-state prefetch skipped, Get-AzPolicyState is not the Az.PolicyInsights command (a test stub or wrapper); every subscription is read in the per-subscription pass.'
+            }
             return $prefetched
         }
         $timer = [System.Diagnostics.Stopwatch]::StartNew()
@@ -527,9 +798,21 @@ function Get-ScoutSubscriptionSecurityPolicySweep {
         $prefetched = @{}
         if (@($Entries).Count -lt 2) { return $prefetched }
         $securityCommand = Get-Command Get-AzSecurityPricing -ErrorAction SilentlyContinue
-        if ($null -eq $securityCommand -or $securityCommand.CommandType -ne 'Cmdlet') {
-            Write-Verbose 'Get-ScoutSubscriptionSecurityPolicySweep: per-subscription prefetch skipped, Az.Security is not loaded as its real cmdlets (a test stand-in).'
+        if ($null -eq $securityCommand) {
+            Write-Verbose 'Get-ScoutSubscriptionSecurityPolicySweep: per-subscription prefetch skipped, the Az.Security module is not installed; Defender datasets are read through ARM REST in the per-subscription pass.'
             return $prefetched
+        }
+        if ($securityCommand.CommandType -ne 'Cmdlet') {
+            Write-Verbose 'Get-ScoutSubscriptionSecurityPolicySweep: per-subscription prefetch skipped, Get-AzSecurityPricing is installed but is not a compiled Az.Security cmdlet (a test stub or wrapper function).'
+            return $prefetched
+        }
+        $datasetCommands = @{
+            DefenderAlerts                 = 'Get-AzSecurityAlert'
+            DefenderPricing                = 'Get-AzSecurityPricing'
+            DefenderSecureScores           = 'Get-AzSecuritySecureScore'
+            DefenderSecureScoreControls    = 'Get-AzSecuritySecureScoreControl'
+            DefenderRegulatoryStandards    = 'Get-AzRegulatoryComplianceStandard'
+            SubscriptionDiagnosticSettings = 'Get-AzDiagnosticSetting'
         }
         $cached = @(Get-AzContext -ListAvailable -ErrorAction SilentlyContinue)
         $work = [System.Collections.Generic.List[object]]::new()
@@ -541,6 +824,8 @@ function Get-ScoutSubscriptionSecurityPolicySweep {
             } | Select-Object -First 1
             if ($null -eq $context) { continue }
             foreach ($dataset in @('DefenderAlerts', 'DefenderPricing', 'DefenderSecureScores', 'DefenderSecureScoreControls', 'DefenderRegulatoryStandards', 'SubscriptionDiagnosticSettings')) {
+                # A dataset whose cmdlet is not installed is read through REST by the ordinary pass.
+                if (-not $cmdAvailable[$datasetCommands[$dataset]]) { continue }
                 $work.Add([pscustomobject]@{ SubscriptionId = $entry.Id; Dataset = $dataset; Context = $context })
             }
         }
@@ -716,7 +1001,7 @@ function Get-ScoutSubscriptionSecurityPolicySweep {
                     else { Get-ScoutDefenderAssessments -SubscriptionId $subscriptionId }
                 }
 
-            $queries.DefenderPricing = Invoke-ScoutDefenderPricingDataset -SubscriptionName $subscriptionName `
+            $queries.DefenderPricing = Invoke-ScoutDefenderPricingDataset -SubscriptionName $subscriptionName -SubscriptionId $subscriptionId `
                 -Prefetched $(if ($prefetchedCalls.ContainsKey("$subscriptionId|DefenderPricing")) { , @($prefetchedCalls["$subscriptionId|DefenderPricing"]) } else { $null })
 
             $queries.DefenderSecureScores = Invoke-ScoutSweepDataset `
@@ -724,7 +1009,8 @@ function Get-ScoutSubscriptionSecurityPolicySweep {
                 -SubscriptionName $subscriptionName `
                 -Operation {
                     if ($prefetchedCalls.ContainsKey("$subscriptionId|DefenderSecureScores")) { @($prefetchedCalls["$subscriptionId|DefenderSecureScores"]) }
-                    else { Get-AzSecuritySecureScore -ErrorAction Stop }
+                    elseif ($cmdAvailable['Get-AzSecuritySecureScore']) { Get-AzSecuritySecureScore -ErrorAction Stop }
+                    else { Get-ScoutSecureScoreRest -SubscriptionId $subscriptionId }
                 }
 
             if (@($queries.DefenderSecureScores.Data).Count -gt 0) {
@@ -733,7 +1019,8 @@ function Get-ScoutSubscriptionSecurityPolicySweep {
                     -SubscriptionName $subscriptionName `
                     -Operation {
                         if ($prefetchedCalls.ContainsKey("$subscriptionId|DefenderSecureScoreControls")) { @($prefetchedCalls["$subscriptionId|DefenderSecureScoreControls"]) }
-                        else { Get-AzSecuritySecureScoreControl -ErrorAction Stop }
+                        elseif ($cmdAvailable['Get-AzSecuritySecureScoreControl']) { Get-AzSecuritySecureScoreControl -ErrorAction Stop }
+                        else { Get-ScoutSecureScoreControlRest -SubscriptionId $subscriptionId }
                     }
             }
             else {
@@ -746,7 +1033,8 @@ function Get-ScoutSubscriptionSecurityPolicySweep {
 
             $queries.DefenderRegulatoryStandards = Invoke-ScoutSweepDataset -Dataset 'DefenderRegulatoryStandards' -SubscriptionName $subscriptionName -ProviderRegistrationIsUnavailable -Operation {
                 if ($prefetchedCalls.ContainsKey("$subscriptionId|DefenderRegulatoryStandards")) { @($prefetchedCalls["$subscriptionId|DefenderRegulatoryStandards"]) }
-                else { Get-AzRegulatoryComplianceStandard -ErrorAction Stop }
+                elseif ($cmdAvailable['Get-AzRegulatoryComplianceStandard']) { Get-AzRegulatoryComplianceStandard -ErrorAction Stop }
+                else { Get-ScoutRegulatoryComplianceStandardRest -SubscriptionId $subscriptionId }
             }
 
             $resourceId = "/subscriptions/$subscriptionId"
@@ -755,7 +1043,8 @@ function Get-ScoutSubscriptionSecurityPolicySweep {
                 -SubscriptionName $subscriptionName `
                 -Operation {
                     if ($prefetchedCalls.ContainsKey("$subscriptionId|SubscriptionDiagnosticSettings")) { @($prefetchedCalls["$subscriptionId|SubscriptionDiagnosticSettings"]) }
-                    else { Get-AzDiagnosticSetting -ResourceId $resourceId -ErrorAction Stop }
+                    elseif ($cmdAvailable['Get-AzDiagnosticSetting']) { Get-AzDiagnosticSetting -ResourceId $resourceId -ErrorAction Stop }
+                    else { Get-ScoutDiagnosticSettingRest -SubscriptionId $subscriptionId }
                 }
 
             $queries.PolicyComplianceStates = Invoke-ScoutSweepDataset `
@@ -763,7 +1052,8 @@ function Get-ScoutSubscriptionSecurityPolicySweep {
                 -SubscriptionName $subscriptionName `
                 -Operation {
                     if ($prefetchedPolicyStates.ContainsKey($subscriptionId)) { @($prefetchedPolicyStates[$subscriptionId]) }
-                    else { Get-AzPolicyState -SubscriptionId $subscriptionId -ErrorAction Stop }
+                    elseif ($cmdAvailable['Get-AzPolicyState']) { Get-AzPolicyState -SubscriptionId $subscriptionId -ErrorAction Stop }
+                    else { Get-ScoutPolicyStateRest -SubscriptionId $subscriptionId }
                 }
 
             $reasons = [ordered]@{}
@@ -789,6 +1079,12 @@ function Get-ScoutSubscriptionSecurityPolicySweep {
                 DefenderRegulatoryStandards = 'Get-AzRegulatoryComplianceStandard'
                 SubscriptionDiagnosticSettings = 'Get-AzDiagnosticSetting'
                 PolicyComplianceStates = 'Get-AzPolicyState'
+            }
+            # Say so when the data came from ARM REST because the module is not installed.
+            foreach ($optionalCommand in $optionalCommands) {
+                if (-not $cmdAvailable[$optionalCommand.Command]) {
+                    $operationNames[$optionalCommand.Dataset] = 'ARM REST via Invoke-AzRestMethod ({0} not installed)' -f $optionalCommand.Module
+                }
             }
             $sourceOperations = @($queries.Keys | ForEach-Object {
                     $datasetName = [string]$_

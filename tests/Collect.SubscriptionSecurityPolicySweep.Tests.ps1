@@ -624,3 +624,193 @@ Describe 'Get-ScoutSubscriptionSecurityPolicySweep assessment prefetch' {
         $results[0].properties.DefenderAssessments[0].Name | Should -Be 'assessment-sub-1'
     }
 }
+
+Describe 'Get-ScoutSubscriptionSecurityPolicySweep optional-module REST fallback' {
+    BeforeEach {
+        Initialize-ScoutSweepStub
+
+        # Simulate a machine without Az.Security, Az.Monitor and Az.PolicyInsights: the stubs the
+        # shared initialiser created are removed and Get-Command reports the cmdlets as absent
+        # even if the real modules happen to be installed where the tests run.
+        $script:missingCommands = @(
+            'Get-AzSecurityAlert', 'Get-AzSecurityAssessment', 'Get-AzSecurityPricing',
+            'Get-AzSecuritySecureScore', 'Get-AzSecuritySecureScoreControl',
+            'Get-AzRegulatoryComplianceStandard', 'Get-AzDiagnosticSetting', 'Get-AzPolicyState'
+        )
+        foreach ($name in $script:missingCommands) { Remove-Item "Function:\$name" -Force -ErrorAction SilentlyContinue }
+        Mock Get-Command { $null } -ParameterFilter { $Name -in $script:missingCommands }
+
+        $script:restCalls = [System.Collections.Generic.List[string]]::new()
+        $script:policyPages = 0
+        $script:pricingResponse = $null
+        function global:Invoke-AzRestMethod {
+            param($Path, $Method, $ErrorAction)
+            $null = $ErrorAction
+            $script:restCalls.Add("$Method $Path")
+            $content = $null
+            if ($Path -match 'Microsoft\.Security/alerts\?') { $content = '{"value":[]}' }
+            elseif ($Path -match 'Microsoft\.Security/assessments\?') { $content = '{"value":[{"id":"/a/1","name":"a1","properties":{"displayName":"Assessment 1","status":{"code":"Unhealthy"}}}]}' }
+            elseif ($Path -match 'Microsoft\.Security/pricings\?') {
+                if ($null -ne $script:pricingResponse) { return $script:pricingResponse }
+                $content = '{"value":[{"id":"/subscriptions/sub-1/providers/Microsoft.Security/pricings/VirtualMachines","name":"VirtualMachines","type":"Microsoft.Security/pricings","properties":{"pricingTier":"Standard","subPlan":"P2","freeTrialRemainingTime":"P30D","deprecated":false,"extensions":[{"name":"AgentlessScanning","isEnabled":"True","operationStatus":{"code":"Succeeded"}}]}}]}'
+            }
+            elseif ($Path -match 'Microsoft\.Security/secureScoreControls\?') {
+                $content = '{"value":[{"id":"/c/1","name":"c1","properties":{"displayName":"Enable MFA","healthyResourceCount":1,"unhealthyResourceCount":2,"notApplicableResourceCount":3,"weight":4,"score":{"current":2.5,"max":10,"percentage":0.25},"definition":{"id":"/d/1","name":"d1","properties":{"displayName":"Enable MFA","maxScore":10,"assessmentDefinitions":[{"id":"/providers/Microsoft.Security/assessmentMetadata/abc"}]}}}}]}'
+            }
+            elseif ($Path -match 'Microsoft\.Security/secureScores\?') {
+                $content = '{"value":[{"id":"/s/ascScore","name":"ascScore","properties":{"displayName":"ASC score","weight":67,"score":{"current":23.5,"max":39,"percentage":0.6026}}}]}'
+            }
+            elseif ($Path -match 'regulatoryComplianceStandards\?') {
+                $content = '{"value":[{"id":"/r/pci","name":"PCI-DSS-3.2","properties":{"state":"Failed","passedControls":7,"failedControls":4,"skippedControls":1,"unsupportedControls":2}}]}'
+            }
+            elseif ($Path -match 'Microsoft\.Insights/diagnosticSettings\?') {
+                $content = '{"value":[{"id":"subscriptions/sub-1/providers/AzureResourceManager/diagnosticSettings/ds1","name":"ds1","properties":{"workspaceId":"/w/ws1","logs":[{"category":"Security","enabled":true},{"category":"Policy","enabled":false}]}}]}'
+            }
+            elseif ($Path -match 'PolicyInsights/policyStates/latest/queryResults') {
+                $script:policyPages++
+                if ($script:policyPages -eq 1) {
+                    $content = '{"@odata.context":"x","value":[{"@odata.id":null,"policyAssignmentName":"assign-1","complianceState":"NonCompliant","isCompliant":false,"resourceId":"/r/1","timestamp":"2026-01-02T03:04:05Z"}],"@odata.nextLink":"https://management.azure.com/subscriptions/sub-1/providers/Microsoft.PolicyInsights/policyStates/latest/queryResults?api-version=2019-10-01&$skiptoken=tok"}'
+                }
+                else {
+                    $content = '{"value":[{"policyAssignmentName":"assign-2","complianceState":"Compliant","isCompliant":true,"resourceId":"/r/2"}]}'
+                }
+            }
+            else { throw "Unexpected REST path $Path" }
+            [pscustomobject]@{ StatusCode = 200; Content = $content }
+        }
+    }
+
+    AfterEach {
+        Clear-ScoutSweepStub
+    }
+
+    It 'reads every dataset through ARM REST in the shape the cmdlet objects carry' {
+        $result = @(Get-ScoutSubscriptionSecurityPolicySweep -Subscriptions @($script:subscriptions[0]) -WarningAction SilentlyContinue)[0]
+        $p = $result.properties
+
+        @($p.CollectionErrors).Count | Should -Be 0
+        foreach ($dataset in @('DefenderAlerts', 'DefenderAssessments', 'DefenderPricing', 'DefenderSecureScores', 'DefenderSecureScoreControls', 'DefenderRegulatoryStandards', 'SubscriptionDiagnosticSettings', 'PolicyComplianceStates')) {
+            $p.CollectionStatus.$dataset | Should -Be 'Success'
+        }
+
+        $p.DefenderPricing[0].Name | Should -Be 'VirtualMachines'
+        $p.DefenderPricing[0].PricingTier | Should -Be 'Standard'
+        $p.DefenderPricing[0].SubPlan | Should -Be 'P2'
+        $p.DefenderPricing[0].FreeTrialRemainingTime | Should -BeOfType ([timespan])
+        $p.DefenderPricing[0].FreeTrialRemainingTime.TotalDays | Should -Be 30
+        $p.DefenderPricing[0].Extensions[0].Name | Should -Be 'AgentlessScanning'
+        $p.DefenderPricing[0].Extensions[0].IsEnabled | Should -Be 'True'
+
+        $p.DefenderSecureScores[0].Name | Should -Be 'ascScore'
+        $p.DefenderSecureScores[0].CurrentScore | Should -Be 23.5
+        $p.DefenderSecureScores[0].MaxScore | Should -Be 39
+        $p.DefenderSecureScores[0].Percentage | Should -Be 0.6026
+
+        $p.DefenderSecureScoreControls[0].DisplayName | Should -Be 'Enable MFA'
+        $p.DefenderSecureScoreControls[0].Score.Max | Should -Be 10
+        $p.DefenderSecureScoreControls[0].UnhealthyResourceCount | Should -Be 2
+        $p.DefenderSecureScoreControls[0].Definition.AssessmentDefinitions[0].Id | Should -Match 'assessmentMetadata/abc$'
+
+        $p.DefenderRegulatoryStandards[0].Name | Should -Be 'PCI-DSS-3.2'
+        $p.DefenderRegulatoryStandards[0].State | Should -Be 'Failed'
+        $p.DefenderRegulatoryStandards[0].PassedControls | Should -Be 7
+        $p.DefenderRegulatoryStandards[0].UnsupportedControls | Should -Be 2
+
+        $p.SubscriptionDiagnosticSettings[0].Name | Should -Be 'ds1'
+        $p.SubscriptionDiagnosticSettings[0].WorkspaceId | Should -Be '/w/ws1'
+        @($p.SubscriptionDiagnosticSettings[0].Logs).Count | Should -Be 2
+        $p.SubscriptionDiagnosticSettings[0].Logs[0].Category | Should -Be 'Security'
+        $p.SubscriptionDiagnosticSettings[0].Logs[0].Enabled | Should -BeTrue
+        $p.SubscriptionDiagnosticSettings[0].Logs[0].RetentionPolicy.Days | Should -Be 0
+
+        $p.DefenderAssessments[0].DisplayName | Should -Be 'Assessment 1'
+        $p.DefenderAssessments[0].Status.Code | Should -Be 'Unhealthy'
+
+        ($p.SourceOperations | Where-Object Dataset -eq 'DefenderPricing').Operation | Should -Match 'ARM REST.*Az\.Security not installed'
+    }
+
+    It 'follows policy-state nextLink pages with POST and drops OData annotations' {
+        $result = @(Get-ScoutSubscriptionSecurityPolicySweep -Subscriptions @($script:subscriptions[0]) -WarningAction SilentlyContinue)[0]
+
+        $states = @($result.properties.PolicyComplianceStates)
+        @($states.PolicyAssignmentName) | Should -Be @('assign-1', 'assign-2')
+        $states[0].ComplianceState | Should -Be 'NonCompliant'
+        $states[0].IsCompliant | Should -BeFalse
+        @($states[0].PSObject.Properties.Name | Where-Object { $_ -match 'odata' }).Count | Should -Be 0
+
+        $policyCalls = @($script:restCalls | Where-Object { $_ -match 'PolicyInsights' })
+        $policyCalls.Count | Should -Be 2
+        $policyCalls[0] | Should -Be 'POST /subscriptions/sub-1/providers/Microsoft.PolicyInsights/policyStates/latest/queryResults?api-version=2019-10-01'
+        $policyCalls[1] | Should -Be 'POST /subscriptions/sub-1/providers/Microsoft.PolicyInsights/policyStates/latest/queryResults?api-version=2019-10-01&$skiptoken=tok'
+    }
+
+    It 'issues only read requests (GET, plus POST for the policy-state query)' {
+        Get-ScoutSubscriptionSecurityPolicySweep -Subscriptions @($script:subscriptions[0]) -WarningAction SilentlyContinue | Out-Null
+
+        foreach ($call in $script:restCalls) {
+            if ($call -match 'PolicyInsights') { $call | Should -Match '^POST ' }
+            else { $call | Should -Match '^GET ' }
+        }
+    }
+
+    It 'warns once per sweep, not once per subscription, naming the modules and the fallback' {
+        $results = @(Get-ScoutSubscriptionSecurityPolicySweep -Subscriptions $script:subscriptions -WarningVariable warnings -WarningAction SilentlyContinue)
+
+        $results.Count | Should -Be 2
+        @($warnings).Count | Should -Be 1
+        $text = [string]$warnings[0]
+        $text | Should -Match 'Az\.Security'
+        $text | Should -Match 'Az\.Monitor'
+        $text | Should -Match 'Az\.PolicyInsights'
+        $text | Should -Match 'ARM REST'
+        $text | Should -Not -Match 'is not recognized'
+        # Both subscriptions were still read.
+        @($script:restCalls | Where-Object { $_ -match 'sub-2/providers/Microsoft\.Security/pricings' }).Count | Should -Be 1
+    }
+
+    It 'says "not installed", not "test stand-in", when the prefetch is skipped for a missing module' {
+        $output = @(Get-ScoutSubscriptionSecurityPolicySweep -Subscriptions $script:subscriptions -Verbose -WarningAction SilentlyContinue 4>&1)
+        $verbose = @($output | Where-Object { $_ -is [System.Management.Automation.VerboseRecord] } | ForEach-Object { [string]$_.Message })
+
+        @($verbose | Where-Object { $_ -match 'Az\.Security module is not installed' }).Count | Should -BeGreaterThan 0
+        @($verbose | Where-Object { $_ -match 'Az\.PolicyInsights module is not installed' }).Count | Should -BeGreaterThan 0
+        @($verbose | Where-Object { $_ -match 'stand-in' }).Count | Should -Be 0
+    }
+
+    It 'still classifies an unregistered Microsoft.Security provider on the REST path as expected unavailable' {
+        $script:pricingResponse = [pscustomobject]@{
+            StatusCode = 409
+            Content    = '{"error":{"code":"MissingSubscriptionRegistration","message":"Please register to Microsoft.Security in order to view your security status"}}'
+        }
+
+        $result = @(Get-ScoutSubscriptionSecurityPolicySweep -Subscriptions @($script:subscriptions[0]) -WarningVariable warnings -WarningAction SilentlyContinue)[0]
+
+        $result.properties.CollectionStatus.DefenderPricing | Should -Be 'Unavailable'
+        @($result.properties.CollectionErrors | Where-Object Dataset -eq 'DefenderPricing').Count | Should -Be 0
+        ($warnings -join "`n") | Should -Not -Match "'DefenderPricing' failed"
+    }
+
+    It 'reports a REST 403 against the affected dataset only' {
+        $script:pricingResponse = [pscustomobject]@{ StatusCode = 403; Content = '{"error":{"code":"AuthorizationFailed"}}' }
+
+        $result = @(Get-ScoutSubscriptionSecurityPolicySweep -Subscriptions @($script:subscriptions[0]) -WarningAction SilentlyContinue)[0]
+
+        $result.properties.CollectionStatus.DefenderPricing | Should -Be 'Unavailable'
+        $result.properties.CollectionErrors[0].Message | Should -Match '403|AuthorizationFailed'
+        $result.properties.CollectionStatus.DefenderSecureScores | Should -Be 'Success'
+    }
+}
+
+Describe 'Get-ScoutSubscriptionSecurityPolicySweep with the optional cmdlets present' {
+    BeforeEach { Initialize-ScoutSweepStub }
+    AfterEach { Clear-ScoutSweepStub }
+
+    It 'emits no module warning and never calls ARM REST' {
+        $results = @(Get-ScoutSubscriptionSecurityPolicySweep -Subscriptions $script:subscriptions -WarningVariable warnings)
+
+        $results.Count | Should -Be 2
+        @($warnings).Count | Should -Be 0
+        $results[0].properties.DefenderPricing[0].Name | Should -Be 'pricing-sub-1'
+        ($results[0].properties.SourceOperations | Where-Object Dataset -eq 'DefenderPricing').Operation | Should -Be 'Get-AzSecurityPricing'
+    }
+}

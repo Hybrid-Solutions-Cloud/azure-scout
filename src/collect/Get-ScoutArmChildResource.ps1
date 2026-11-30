@@ -1193,6 +1193,25 @@ function Get-ScoutArmChildResource {
             if ($null -ne $Outcome) { $Outcome['Answered'] = $true }
             return $null
         }
+        # An Azure VMware Solution private cloud without iSCSI multipath answers its iscsiPaths list
+        # with 400 "IscsiMultipath is not enabled for private cloud": the feature is off, so there is
+        # nothing to list. Seen live on two private clouds.
+        if ($DatasetName -eq 'AvsIscsiPaths' -and $StatusCode -eq 400 -and $Message -match '(?i)IscsiMultipath is not enabled') {
+            Write-ArmChildOperation @Operation -Uri $CurrentPath -Status 'NotApplicable' -Reason "Not applicable: iSCSI multipath is not enabled on private cloud '$ParentName'."
+            if ($null -ne $Outcome) { $Outcome['Answered'] = $true }
+            return $null
+        }
+        # The PARENT itself is gone: it was in the Resource Graph snapshot but was deleted before its
+        # child was read (seen live: short-lived public IPs in a Databricks-managed resource group,
+        # deleted during a 90-minute sweep). ARM answers 404 ResourceNotFound naming the parent. There
+        # is nothing to assess on a resource that no longer exists, so this is not a failure.
+        if ($StatusCode -eq 404 -and -not [string]::IsNullOrWhiteSpace($ParentName) -and
+            $Message -match '(?i)\b(ResourceNotFound|ParentResourceNotFound)\b' -and
+            $Message -match ("(?i)/" + [regex]::Escape($ParentName) + "'")) {
+            Write-ArmChildOperation @Operation -Uri $CurrentPath -Status 'NotApplicable' -Reason "Not applicable: '$ParentName' was deleted after discovery."
+            if ($null -ne $Outcome) { $Outcome['Answered'] = $true }
+            return $null
+        }
         if ($NotFoundIsEmpty -and $StatusCode -eq 404) {
             Write-ArmChildOperation @Operation -Uri $CurrentPath -Status 'Empty'
             if ($null -ne $Outcome) { $Outcome['Answered'] = $true }
@@ -1671,6 +1690,15 @@ function Get-ScoutArmChildResource {
         'StorageFileShares',
         'StorageQueues',
         'StorageTables',
+        # The same reasoning for the per-workspace and per-component lists: one independent GET each,
+        # and a large estate has hundreds of workspaces (211 in one live run, about 20 minutes one at a
+        # time). They keep the whole child too.
+        'AVDApplications',
+        'AppInsightsProactiveDetection',
+        'LAWorkspaceLinkedServices',
+        'LAWorkspaceSavedSearches',
+        'LAWorkspaceTables',
+        'SentinelDataConnectors',
         'StorageBlobServiceProperties',
         'StorageFileServiceProperties',
         'SqlServerAuditing',
@@ -1694,6 +1722,14 @@ function Get-ScoutArmChildResource {
         'AvsIscsiPaths',
         'AvsMaintenances'
     ) + @($DepthSpec.Keys | Where-Object { -not $DepthSpec[$_].ContainsKey('Via') })
+    # Parallel datasets whose rows keep the WHOLE child rather than an allow-list: they were read whole
+    # before they joined the batch, and their worksheets and rules read properties no allow-list names.
+    $WholeChildDatasets = @(
+        'ResourceDiagnosticSettings', 'StorageLifecyclePolicies',
+        'StorageBlobContainers', 'StorageFileShares', 'StorageQueues', 'StorageTables',
+        'AVDApplications', 'AppInsightsProactiveDetection', 'LAWorkspaceLinkedServices',
+        'LAWorkspaceSavedSearches', 'LAWorkspaceTables', 'SentinelDataConnectors'
+    )
     # (AB#9300, 3.18.20) Every first-level depth dataset is one GET per parent and joins the parallel batch
     # with the AVS lists; the second-level ones (AfdOrigins, AfdRoutes) wait for their first-level answer.
 
@@ -1894,6 +1930,28 @@ function Get-ScoutArmChildResource {
                     if (-not (Test-StorageServiceSupported -Parent $Parent -Service Table)) { continue }
                     @{ Parent = $Parent; Suffix = '/tableServices/default/tables?api-version=2023-05-01'; NotFoundIsEmpty = $false }
                 }
+            }
+            # Per-workspace / per-component lists (moved from one-at-a-time loops). Same requests and
+            # api-versions as before; NotFoundIsEmpty stays off as it was.
+            'AVDApplications' {
+                foreach ($Parent in $AvdParents) { @{ Parent = $Parent; Suffix = '/applications?api-version=2022-09-09'; NotFoundIsEmpty = $false } }
+            }
+            'AppInsightsProactiveDetection' {
+                foreach ($Parent in $AppInsightsParents) { @{ Parent = $Parent; Suffix = '/ProactiveDetectionConfigs?api-version=2018-05-01-preview'; NotFoundIsEmpty = $false } }
+            }
+            'LAWorkspaceLinkedServices' {
+                foreach ($Parent in $LogAnalyticsParents) { @{ Parent = $Parent; Suffix = '/linkedServices?api-version=2020-08-01'; NotFoundIsEmpty = $false } }
+            }
+            'LAWorkspaceSavedSearches' {
+                foreach ($Parent in $LogAnalyticsParents) { @{ Parent = $Parent; Suffix = '/savedSearches?api-version=2020-08-01'; NotFoundIsEmpty = $false } }
+            }
+            'LAWorkspaceTables' {
+                foreach ($Parent in $LogAnalyticsParents) { @{ Parent = $Parent; Suffix = '/tables?api-version=2022-10-01'; NotFoundIsEmpty = $false } }
+            }
+            'SentinelDataConnectors' {
+                # A workspace not onboarded to Sentinel answers 400; Complete-ArmChildFetch turns that
+                # into NotApplicable exactly as it did when this ran one workspace at a time.
+                foreach ($Parent in $LogAnalyticsParents) { @{ Parent = $Parent; Suffix = '/providers/Microsoft.SecurityInsights/dataConnectors?api-version=2023-11-01'; NotFoundIsEmpty = $false } }
             }
             'StorageBlobServiceProperties' {
                 foreach ($Parent in $StorageAccountParents) {
@@ -2237,72 +2295,10 @@ function Get-ScoutArmChildResource {
                 }
                 Write-Verbose 'Get-ScoutArmChildResource: SearchIndexes not assessed because Azure AI Search exposes indexes only through its data plane.'
             }
-            'AVDApplications' {
-                foreach ($Parent in $AvdParents) {
-                    $Base = [string](Get-ArmParentValue -InputObject $Parent -Name @('id', 'ID'))
-                    $Content = Get-ArmChildContent -Path "$Base/applications?api-version=2022-09-09" -DatasetName $DatasetName -ParentName (
-                        Get-ArmParentValue -InputObject $Parent -Name @('name', 'NAME')
-                    )
-                    foreach ($Child in @(Get-ArmChildItemSet -Content $Content)) {
-                        ConvertTo-ArmChildRow -Child $Child -Parent $Parent -DatasetName $DatasetName
-                    }
-                }
-            }
-            'AppInsightsProactiveDetection' {
-                foreach ($Parent in $AppInsightsParents) {
-                    $Base = [string](Get-ArmParentValue -InputObject $Parent -Name @('id', 'ID'))
-                    $Content = Get-ArmChildContent -Path "$Base/ProactiveDetectionConfigs?api-version=2018-05-01-preview" -DatasetName $DatasetName -ParentName (
-                        Get-ArmParentValue -InputObject $Parent -Name @('name', 'NAME')
-                    )
-                    foreach ($Child in @(Get-ArmChildItemSet -Content $Content)) {
-                        ConvertTo-ArmChildRow -Child $Child -Parent $Parent -DatasetName $DatasetName
-                    }
-                }
-            }
-            'LAWorkspaceLinkedServices' {
-                foreach ($Parent in $LogAnalyticsParents) {
-                    $Base = [string](Get-ArmParentValue -InputObject $Parent -Name @('id', 'ID'))
-                    $Content = Get-ArmChildContent -Path "$Base/linkedServices?api-version=2020-08-01" -DatasetName $DatasetName -ParentName (
-                        Get-ArmParentValue -InputObject $Parent -Name @('name', 'NAME')
-                    )
-                    foreach ($Child in @(Get-ArmChildItemSet -Content $Content)) {
-                        ConvertTo-ArmChildRow -Child $Child -Parent $Parent -DatasetName $DatasetName
-                    }
-                }
-            }
-            'LAWorkspaceSavedSearches' {
-                foreach ($Parent in $LogAnalyticsParents) {
-                    $Base = [string](Get-ArmParentValue -InputObject $Parent -Name @('id', 'ID'))
-                    $Content = Get-ArmChildContent -Path "$Base/savedSearches?api-version=2020-08-01" -DatasetName $DatasetName -ParentName (
-                        Get-ArmParentValue -InputObject $Parent -Name @('name', 'NAME')
-                    )
-                    foreach ($Child in @(Get-ArmChildItemSet -Content $Content)) {
-                        ConvertTo-ArmChildRow -Child $Child -Parent $Parent -DatasetName $DatasetName
-                    }
-                }
-            }
-            'LAWorkspaceTables' {
-                foreach ($Parent in $LogAnalyticsParents) {
-                    $Base = [string](Get-ArmParentValue -InputObject $Parent -Name @('id', 'ID'))
-                    $Content = Get-ArmChildContent -Path "$Base/tables?api-version=2022-10-01" -DatasetName $DatasetName -ParentName (
-                        Get-ArmParentValue -InputObject $Parent -Name @('name', 'NAME')
-                    )
-                    foreach ($Child in @(Get-ArmChildItemSet -Content $Content)) {
-                        ConvertTo-ArmChildRow -Child $Child -Parent $Parent -DatasetName $DatasetName
-                    }
-                }
-            }
-            'SentinelDataConnectors' {
-                foreach ($Parent in $LogAnalyticsParents) {
-                    $Base = [string](Get-ArmParentValue -InputObject $Parent -Name @('id', 'ID'))
-                    $Content = Get-ArmChildContent -Path "$Base/providers/Microsoft.SecurityInsights/dataConnectors?api-version=2023-11-01" -DatasetName $DatasetName -ParentName (
-                        Get-ArmParentValue -InputObject $Parent -Name @('name', 'NAME')
-                    )
-                    foreach ($Child in @(Get-ArmChildItemSet -Content $Content)) {
-                        ConvertTo-ArmChildRow -Child $Child -Parent $Parent -DatasetName $DatasetName
-                    }
-                }
-            }
+            # AVDApplications, AppInsightsProactiveDetection, LAWorkspaceLinkedServices,
+            # LAWorkspaceSavedSearches, LAWorkspaceTables and SentinelDataConnectors are one GET per
+            # parent and are read by the shared per-parent apply step below; see Get-ArmWorkItem.
+
             'SentinelIngestion' {
                 $logToken = $null
                 $tokenStartedAt = Get-Date
@@ -2353,7 +2349,60 @@ function Get-ScoutArmChildResource {
                     }
                 }
                 if ($logToken) {
+                    # The ingestion query is a 30-day `union *` per workspace: seconds on a quiet one,
+                    # minutes on a busy one (7 and 11 minutes for two workspaces in one live run, which
+                    # held all 211 workspaces behind them). The queries are therefore sent up to
+                    # $ThrottleLimit at a time first, and APPLIED below in workspace order on this
+                    # thread, so rows, operations and health are the same as a one-at-a-time run. A
+                    # workspace the batch did not answer is queried inline as before. A unit-test mock of
+                    # Invoke-RestMethod is invisible to a runspace, so the batch runs only against the
+                    # real cmdlet.
+                    $IngestionQuery = 'union withsource=__AzureScoutIngestionSourceTable * | summarize LastRecord=max(TimeGenerated), Count=count() by TableName=__AzureScoutIngestionSourceTable | order by Count desc | take 40'
+                    $IngestionTimeoutSec = 300
+                    $IngestionPrefetch = @{}
+                    $IngestionRestCommand = Get-Command Invoke-RestMethod -ErrorAction SilentlyContinue
+                    $IngestionAzCommand = Get-Command Invoke-AzRestMethod -ErrorAction SilentlyContinue
+                    $IngestionCanBatch = $Execution -ne 'InProcess' -and $ThrottleLimit -gt 1 -and
+                        $null -ne $IngestionRestCommand -and $IngestionRestCommand.CommandType -eq 'Cmdlet' -and
+                        ($Execution -eq 'Parallel' -or ($null -ne $IngestionAzCommand -and $IngestionAzCommand.CommandType -eq 'Cmdlet'))
+                    if ($IngestionCanBatch) {
+                        $IngestionRequests = @(for ($WorkspaceIndex = 0; $WorkspaceIndex -lt $LogAnalyticsParents.Count; $WorkspaceIndex++) {
+                                $WorkspaceProperties = Get-ArmParentValue -InputObject $LogAnalyticsParents[$WorkspaceIndex] -Name @('properties', 'PROPERTIES')
+                                $WorkspaceCustomerId = if ($null -ne $WorkspaceProperties) { [string](Get-ArmParentValue -InputObject $WorkspaceProperties -Name @('customerId', 'CUSTOMERID')) } else { '' }
+                                if (-not [string]::IsNullOrWhiteSpace($WorkspaceCustomerId)) {
+                                    [pscustomobject]@{ Index = $WorkspaceIndex; Uri = "https://api.loganalytics.io/v1/workspaces/$WorkspaceCustomerId/query" }
+                                }
+                            })
+                        if ($IngestionRequests.Count -ge 2) {
+                            $IngestionBody = @{ query = $IngestionQuery; timespan = 'P30D' } | ConvertTo-Json -Compress
+                            try {
+                                $IngestionResults = @($IngestionRequests | ForEach-Object -ThrottleLimit $ThrottleLimit -Parallel {
+                                        $request = $_
+                                        $started = Get-Date
+                                        try {
+                                            $answer = Invoke-RestMethod -Uri $request.Uri -Method POST -Authentication Bearer -Token $using:logToken `
+                                                -ContentType 'application/json' -Body $using:IngestionBody -TimeoutSec $using:IngestionTimeoutSec -ErrorAction Stop
+                                            [pscustomobject]@{ Index = $request.Index; Response = $answer; Error = $null; StartedAt = $started }
+                                        }
+                                        catch {
+                                            $detail = if ($_.ErrorDetails -and $_.ErrorDetails.Message) { " $($_.ErrorDetails.Message)" } else { '' }
+                                            [pscustomobject]@{ Index = $request.Index; Response = $null; Error = ([string]$_.Exception.Message + $detail); StartedAt = $started }
+                                        }
+                                    })
+                                foreach ($IngestionResult in $IngestionResults) {
+                                    if ($null -ne $IngestionResult -and $IngestionResult.PSObject.Properties['Index']) { $IngestionPrefetch[[int]$IngestionResult.Index] = $IngestionResult }
+                                }
+                            }
+                            catch {
+                                Write-Verbose "Get-ScoutArmChildResource: the Sentinel ingestion batch failed ($($_.Exception.GetType().Name)); querying workspaces one at a time."
+                            }
+                            Write-Verbose ("Get-ScoutArmChildResource: queried ingestion for {0} of {1} workspace(s) {2}-wide." -f $IngestionPrefetch.Count, $IngestionRequests.Count, $ThrottleLimit)
+                        }
+                    }
+
+                    $WorkspacePosition = -1
                     foreach ($Parent in $LogAnalyticsParents) {
+                        $WorkspacePosition++
                         $ParentName = [string](Get-ArmParentValue -InputObject $Parent -Name @('name', 'NAME'))
                         $properties = Get-ArmParentValue -InputObject $Parent -Name @('properties', 'PROPERTIES')
                         $workspaceId = [string](Get-ArmParentValue -InputObject $properties -Name @('customerId', 'CUSTOMERID'))
@@ -2388,9 +2437,17 @@ function Get-ScoutArmChildResource {
                         $uri = "https://api.loganalytics.io/v1/workspaces/$workspaceId/query"
                         $startedAt = Get-Date
                         try {
-                            $query = 'union withsource=__AzureScoutIngestionSourceTable * | summarize LastRecord=max(TimeGenerated), Count=count() by TableName=__AzureScoutIngestionSourceTable | order by Count desc | take 40'
-                            $response = Invoke-ScoutDiagnosticOperation -Operation {
-                                Invoke-RestMethod -Uri $uri -Method POST -Authentication Bearer -Token $logToken -ContentType 'application/json' -Body (@{ query = $query; timespan = 'P30D' } | ConvertTo-Json -Compress) -ErrorAction Stop
+                            $query = $IngestionQuery
+                            if ($IngestionPrefetch.ContainsKey($WorkspacePosition)) {
+                                $Answered = $IngestionPrefetch[$WorkspacePosition]
+                                $startedAt = $Answered.StartedAt
+                                if ($null -ne $Answered.Error) { throw [string]$Answered.Error }
+                                $response = $Answered.Response
+                            }
+                            else {
+                                $response = Invoke-ScoutDiagnosticOperation -Operation {
+                                    Invoke-RestMethod -Uri $uri -Method POST -Authentication Bearer -Token $logToken -ContentType 'application/json' -Body (@{ query = $query; timespan = 'P30D' } | ConvertTo-Json -Compress) -TimeoutSec $IngestionTimeoutSec -ErrorAction Stop
+                                }
                             }
                             $table = @($response.tables | Select-Object -First 1)
                             $columns = if ($table.Count -gt 0) { @($table[0].columns.name) } else { @() }
@@ -2612,7 +2669,7 @@ function Get-ScoutArmChildResource {
                         # ResourceDiagnosticSettings keeps the whole setting (the worksheet shows its
                         # destinations) and so does StorageLifecyclePolicies (its worksheet lists the rules);
                         # every other dataset keeps only its allow-listed scalars.
-                        $RowChild = if ($DatasetName -in @('ResourceDiagnosticSettings', 'StorageLifecyclePolicies', 'StorageBlobContainers', 'StorageFileShares', 'StorageQueues', 'StorageTables')) { $Child } else {
+                        $RowChild = if ($DatasetName -in $WholeChildDatasets) { $Child } else {
                             ConvertTo-ArmSafeChild -Child $Child -DatasetName $DatasetName -Extra $Item.Extra
                         }
                         ConvertTo-ArmChildRow -Child $RowChild -Parent $Item.Parent -DatasetName $DatasetName

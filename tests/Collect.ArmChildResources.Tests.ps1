@@ -1188,4 +1188,90 @@ Describe 'Get-ScoutArmChildResource - storage child lists (#107, #108)' {
         @($warned).Count | Should -Be 1
     }
 }
+
+Describe 'Get-ScoutArmChildResource - expected answers and per-workspace batch' {
+    BeforeEach {
+        $script:ArmCalls = [System.Collections.Generic.List[string]]::new()
+    }
+
+    It 'reads each Log Analytics list once per workspace and keeps the whole child' {
+        function global:Invoke-AzRestMethod {
+            param([string]$Path, [string]$Method, [Parameter(ValueFromRemainingArguments)]$Rest)
+            $null = $Method, $Rest
+            $script:ArmCalls.Add($Path)
+            $item = @{ id = (($Path -split '\?')[0] + '/t1'); name = 't1'; properties = @{ retentionInDays = 30; plan = 'Analytics' } }
+            [pscustomobject]@{ StatusCode = 200; Content = (@{ value = @($item) } | ConvertTo-Json -Depth 6) }
+        }
+        $parents = @(
+            Get-TestParent -Type 'microsoft.operationalinsights/workspaces' -Name 'law-a'
+            Get-TestParent -Type 'microsoft.operationalinsights/workspaces' -Name 'law-b'
+        )
+        $rows = @(Get-ScoutArmChildResource -Resources $parents -Dataset LAWorkspaceTables, LAWorkspaceSavedSearches, LAWorkspaceLinkedServices)
+
+        $script:ArmCalls.Count | Should -Be 6
+        $rows.Count | Should -Be 6
+        @($rows | Where-Object TYPE -eq 'AZSC/ARMChild/LAWorkspaceTables')[0].properties.retentionInDays | Should -Be 30
+        @($rows | Where-Object TYPE -eq 'AZSC/ARMChild/LAWorkspaceTables').PARENTNAME | Should -Be @('law-a', 'law-b')
+    }
+
+    It 'still records a workspace not onboarded to Sentinel as not applicable' {
+        function global:Invoke-AzRestMethod {
+            param([string]$Path, [string]$Method, [Parameter(ValueFromRemainingArguments)]$Rest)
+            $null = $Path, $Method, $Rest
+            [pscustomobject]@{ StatusCode = 400; Content = '{"error":{"code":"BadRequest","message":"Workspace law-a is not onboarded to Microsoft Sentinel"}}' }
+        }
+        $parent = Get-TestParent -Type 'microsoft.operationalinsights/workspaces' -Name 'law-a'
+        $operations = [System.Collections.Generic.List[object]]::new()
+        $rows = @(Get-ScoutArmChildResource -Resources @($parent) -Dataset SentinelDataConnectors -SourceOperations $operations -WarningVariable warned -WarningAction SilentlyContinue)
+        $rows.Count | Should -Be 0
+        @($warned).Count | Should -Be 0
+        $operations[0].Status | Should -Be 'NotApplicable'
+    }
+
+    It 'records an AVS private cloud without iSCSI multipath as not applicable' {
+        function global:Invoke-AzRestMethod {
+            param([string]$Path, [string]$Method, [Parameter(ValueFromRemainingArguments)]$Rest)
+            $null = $Method, $Rest
+            if ($Path -match '/iscsiPaths\?') {
+                return [pscustomobject]@{ StatusCode = 400; Content = '{"error":{"code":"BadRequest","message":"IscsiMultipath is not enabled for private cloud"}}' }
+            }
+            [pscustomobject]@{ StatusCode = 200; Content = '{"value":[]}' }
+        }
+        $parent = Get-TestParent -Type 'microsoft.avs/privateclouds' -Name 'pc'
+        $health = [System.Collections.Generic.List[object]]::new()
+        $operations = [System.Collections.Generic.List[object]]::new()
+        $null = Get-ScoutArmChildResource -Resources @($parent) -Dataset AvsIscsiPaths -CollectionHealth $health -SourceOperations $operations -WarningVariable warned -WarningAction SilentlyContinue
+        @($warned).Count | Should -Be 0
+        @($health).Count | Should -Be 0
+        $operations[0].Status | Should -Be 'NotApplicable'
+    }
+
+    It 'records a parent deleted after discovery as not applicable, not a failure' {
+        function global:Invoke-AzRestMethod {
+            param([string]$Path, [string]$Method, [Parameter(ValueFromRemainingArguments)]$Rest)
+            $null = $Path, $Method, $Rest
+            [pscustomobject]@{ StatusCode = 404; Content = '{"error":{"code":"ResourceNotFound","message":"The Resource ''Microsoft.Network/publicIPAddresses/pip-gone'' under resource group ''rg-test'' was not found."}}' }
+        }
+        $parent = Get-TestParent -Type 'microsoft.network/publicipaddresses' -Name 'pip-gone'
+        $health = [System.Collections.Generic.List[object]]::new()
+        $operations = [System.Collections.Generic.List[object]]::new()
+        $rows = @(Get-ScoutArmChildResource -Resources @($parent) -Dataset ResourceDiagnosticSettings -CollectionHealth $health -SourceOperations $operations -WarningVariable warned -WarningAction SilentlyContinue)
+        $rows.Count | Should -Be 0
+        @($warned).Count | Should -Be 0
+        @($health).Count | Should -Be 0
+        $operations[0].Status | Should -Be 'NotApplicable'
+    }
+
+    It 'still fails a 404 that does not name the parent' {
+        function global:Invoke-AzRestMethod {
+            param([string]$Path, [string]$Method, [Parameter(ValueFromRemainingArguments)]$Rest)
+            $null = $Path, $Method, $Rest
+            [pscustomobject]@{ StatusCode = 404; Content = '{"error":{"code":"ResourceNotFound","message":"The Resource ''Microsoft.Network/publicIPAddresses/someone-else'' was not found."}}' }
+        }
+        $parent = Get-TestParent -Type 'microsoft.network/publicipaddresses' -Name 'pip-here'
+        $health = [System.Collections.Generic.List[object]]::new()
+        $null = Get-ScoutArmChildResource -Resources @($parent) -Dataset ResourceDiagnosticSettings -CollectionHealth $health -WarningAction SilentlyContinue
+        @($health | Where-Object Status -eq 'Unavailable').Count | Should -Be 1
+    }
+}
 }

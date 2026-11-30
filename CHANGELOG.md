@@ -18,6 +18,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `StorageV2` account on a Premium SKU holds page blobs only; it is now asked about blob containers only. Any
   other `FeatureNotSupportedForAccount` answer from a storage list is recorded as `NotApplicable` instead of a
   failure and a warning.
+- **Per-workspace reads ran one at a time.** Log Analytics linked services, saved searches and tables, Sentinel
+  data connectors, Application Insights proactive detection and AVD applications join the per-parent parallel
+  batch (about 20 minutes one at a time on a 211-workspace estate). The Sentinel ingestion query (a 30-day
+  `union *` per workspace, minutes on a busy one) is sent eight at a time with a 300-second client timeout and
+  applied in workspace order.
+- **Resource Graph tables lost to the 16 MB response limit.** A page that failed with `ResponsePayloadTooLarge`
+  was skipped, because the check read only the SDK's generic "BadRequest" message. The error body is now read;
+  the batch restarts with half the page size (down to 50) and then splits the subscription batch. Seen live on
+  `guestconfigurationresources` across 90 subscriptions.
+- **Defender, policy and subscription diagnostic data lost without optional Az modules.** With Az.Security,
+  Az.PolicyInsights or Az.Monitor absent, every subscription logged six "not recognized" warnings and the
+  datasets were empty. The sweep now detects the cmdlets once, warns once naming the missing modules, and reads
+  the same data read-only through ARM REST (`Invoke-AzRestMethod`). The misleading "a test stand-in" verbose
+  message now says when a module is simply not installed.
+- **Expected answers recorded as failures.** An Azure VMware Solution private cloud without iSCSI multipath, and
+  a parent resource deleted between discovery and the child read (404 naming the parent), are `NotApplicable`.
 
 ## [3.18.21] - 2026-11-26 - assessment-only runs collect the same data as combined runs
 
