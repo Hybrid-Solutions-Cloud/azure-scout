@@ -141,7 +141,7 @@ $ResUCount = 1
                 $FinalACLIPs = if ($FinalACLIPs -like '* ,*') { $FinalACLIPs -replace ".$" }else { $FinalACLIPs }
 
                 # Service properties are pre-fetched into a typed envelope during collection.
-                $OperationalEnvelope = @($Resources | Where-Object { $_.TYPE -eq 'AZSC/Operational/StorageAccount' -and $_.id -eq $1.id }) | Select-Object -First 1
+                $OperationalEnvelope = @((Find-AZSCResource -Resources $Resources -Type 'AZSC/Operational/StorageAccount' -Id $1.id)) | Select-Object -First 1
                 $blobProperties = Get-AZSCSafeProperty -InputObject $OperationalEnvelope -Path 'properties.BlobService'
                 $fileProperties = Get-AZSCSafeProperty -InputObject $OperationalEnvelope -Path 'properties.FileService'
 '@

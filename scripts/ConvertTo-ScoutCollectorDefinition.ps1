@@ -111,6 +111,8 @@ function Get-ExternalAccessCall {
         'Get-AZSCSafeProperty'
         'Get-AZSCIdSegment'
         'Get-AZSCCollectedValue'
+        'Get-AZSCResourcesOfType'
+        'Find-AZSCResource'
     )
     $AzureCommandPattern = '^(Get-Az|Invoke-Az|New-Az|Set-Az|Connect-Az|Get-Msol|Get-Mg|Invoke-Mg)'
     $ExactExternalNames = @(

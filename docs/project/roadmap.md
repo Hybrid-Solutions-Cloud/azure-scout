@@ -41,11 +41,15 @@ All collector definitions, source retirement, strict runtime contracts, and repo
 complete. The remaining release steps are package validation, broad test-suite completion, tag, and
 publication. Historical v2 entries below are retained as release history rather than current status.
 
-## Current Release — v3.18.24 — the discovery index on large tenants, clearer run messages, and deleted resources are not failures
+## Current Release — v3.18.25 — collectors look rows up by id instead of searching everything
+
+Collectors look rows up by id instead of searching everything. Twenty-one collectors found a related row by testing every resource in the run once per row; on a 90-subscription tenant with 281,529 rows Compute/VirtualMachine alone took 45 minutes. They now answer each lookup from an index built once, with the same rows in the same order (every collectors golden output unchanged). The supplemental jobs after collection (diagram, Security Center, policy, Advisor, subscriptions) now log their rows and elapsed time and show on the progress line. See #110.
+
+## Previous Release — v3.18.24 — the discovery index on large tenants, clearer run messages, and deleted resources are not failures
 
 The discovery index on large tenants, clearer run messages, and deleted resources are not failures. The relationship map built after collection searched every property of every resource with one PowerShell call per node, about 100 of 281,529 rows a minute on a 90-subscription tenant; it now runs compiled with identical output (23-38x faster). Its console line read `Running API Inventory at: <subscription>`, which looked as if discovery was starting again; it now reads `Reading subscription details (i of N: health events, identities, Advisor score, reservations, policy compliance): <subscription>` and moves the run progress line. The step reads per-subscription data Resource Graph does not hold and does not repeat discovery or the governance step. The extraction summary no longer reports every collection-health note as an unavailable dataset (9,195 on a 90-subscription run, 86% of them not applicable): it now splits them into not read, partly read and not applicable. A resource deleted between discovery and its detail read is recorded as not assessed, deleted after discovery, instead of a failure (over 300 on that run). See #110.
 
-## Previous Release — v3.18.23 — a permission you do not hold is not a failure, and unread data never reads as good news
+## Earlier Release — v3.18.23 — a permission you do not hold is not a failure, and unread data never reads as good news
 
 A permission you do not hold is not a failure, and unread data never reads as good news. Found on the same live 90-subscription run as 3.18.22: every NIC effective-routes and effective-NSG read was refused (403) because Reader does not include those POST actions, which produced 476 warnings and 476 unavailable requests. Operational enrichment now records any refused read as Not assessed, naming the Azure action to grant, with one warning per dataset for the whole run, and the eight-at-a-time pass keeps the refusal instead of asking again. Blob-only and Premium page-blob storage accounts are no longer asked for file-service settings (each was an ERROR line). The Arc server and VM operational reports no longer read an unread dataset as data: a denied Arc policy read showed Compliant, and a machine Update Manager had not assessed showed 0 pending patches; both now show N/A. See #110 and #112.
 

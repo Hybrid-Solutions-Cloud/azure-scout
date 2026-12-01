@@ -100,9 +100,7 @@ $ResUCount = 1
                     # is deliberately limited to in-memory shaping: issuing ARM requests here
                     # made output depend on the per-row reporting path and prevented a
                     # declarative definition from being an equivalent implementation.
-                    $OperationalEnvelope = @($Resources | Where-Object {
-                        $_.TYPE -eq 'AZSC/Operational/ARCServers' -and $_.id -eq $1.id
-                    }) | Select-Object -First 1
+                    $OperationalEnvelope = @((Find-AZSCResource -Resources $Resources -Type 'AZSC/Operational/ARCServers' -Id $1.id)) | Select-Object -First 1
                     $OperationalData = Get-AZSCSafeProperty -InputObject $OperationalEnvelope -Path 'properties'
 
                     # ── Phase 17.2.6: Policies Applied ───────────────────────────────

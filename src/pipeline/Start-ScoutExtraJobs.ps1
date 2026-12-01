@@ -106,10 +106,30 @@ function Start-AZSCExtraJobs {
         $AZSCModule = 'AzureScout'
     }
 
+    # Each job reports its elapsed time and output size to the run log and the progress line (#110). On
+    # a 90-subscription tenant this whole step took almost two hours after the diagrams with nothing
+    # logged, so there was no way to tell which job was slow.
+    $jobTimer = [System.Diagnostics.Stopwatch]::new()
+    $startJob = {
+        param([string] $Name)
+        $jobTimer.Restart()
+        if (Get-Command Write-ScoutRunProgress -ErrorAction SilentlyContinue) { Write-ScoutRunProgress -Detail "supplemental dataset: $Name" -Force }
+        if (Get-Command Write-AZSCLog -ErrorAction SilentlyContinue) { Write-AZSCLog -Level 'VERBOSE' -Message "Supplemental job $Name started." }
+    }
+    $finishJob = {
+        param([string] $Name, $Output)
+        $jobTimer.Stop()
+        if (Get-Command Write-AZSCLog -ErrorAction SilentlyContinue) {
+            Write-AZSCLog -Level 'VERBOSE' -Message ('Supplemental job {0} finished: rows={1}; elapsed={2}' -f $Name, @($Output | Where-Object { $null -ne $_ }).Count, $jobTimer.Elapsed.ToString('hh\:mm\:ss\.fff'))
+        }
+    }
+
     Write-Debug ((get-date -Format 'yyyy-MM-dd_HH_mm_ss')+' - '+'Checking if Draw.io Diagram Job Should be Run.')
     if (![bool]$SkipDiagram) {
         Write-Debug ((get-date -Format 'yyyy-MM-dd_HH_mm_ss')+' - '+'Starting Draw.io Diagram Processing Job.')
+        & $startJob 'Diagram'
         Invoke-AZSCDrawIOJob -Subscriptions $Subscriptions -Resources $Resources -Advisories $Advisories -DDFile $DDFile -DiagramCache $DiagramCache -FullEnv $FullEnv -ResourceContainers $ResourceContainers -Automation $Automation -AZSCModule $AZSCModule -DiscoveryContext $DiscoveryContext
+        & $finishJob 'Diagram' $null
     }
 
     <######################################################### SECURITY CENTER ######################################################################>
@@ -121,7 +141,9 @@ function Start-AZSCExtraJobs {
             try {
                 # $Security, NOT $SecurityCenter -- see note 3 above. $SecurityCenter is the
                 # switch that says whether to do this at all; $Security carries the rows.
+                & $startJob 'Security'
                 $Results.Security = Start-AZSCSecCenterJob -Subscriptions $Subscriptions -Security $Security
+                & $finishJob 'Security' $Results.Security
             }
             catch {
                 Write-Warning "[AzureScout] Security Center processing failed and was skipped: $($_.Exception.Message)"
@@ -136,7 +158,9 @@ function Start-AZSCExtraJobs {
             {
                 Write-Debug ((get-date -Format 'yyyy-MM-dd_HH_mm_ss')+' - '+'Processing Policy.')
                 try {
+                    & $startJob 'Policy'
                     $Results.Policy = Start-AZSCPolicyJob -Subscriptions $Subscriptions -PolicySetDef $PolicySetDef -PolicyAssign $PolicyAssign -PolicyDef $PolicyDef
+                    & $finishJob 'Policy' $Results.Policy
                 }
                 catch {
                     Write-Warning "[AzureScout] Policy processing failed and was skipped: $($_.Exception.Message)"
@@ -152,7 +176,9 @@ function Start-AZSCExtraJobs {
             {
                 Write-Debug ((get-date -Format 'yyyy-MM-dd_HH_mm_ss')+' - '+'Processing Advisory.')
                 try {
+                    & $startJob 'Advisory'
                     $Results.Advisory = Start-AZSCAdvisoryJob -Advisories $Advisories
+                    & $finishJob 'Advisory' $Results.Advisory
                 }
                 catch {
                     Write-Warning "[AzureScout] Advisory processing failed and was skipped: $($_.Exception.Message)"
@@ -164,7 +190,9 @@ function Start-AZSCExtraJobs {
 
     Write-Debug ((get-date -Format 'yyyy-MM-dd_HH_mm_ss')+' - '+'Processing Subscriptions.')
     try {
+        & $startJob 'Subscriptions'
         $Results.Subscriptions = Start-AZSCSubscriptionJob -Subscriptions $Subscriptions -Resources $Resources -CostData $CostData
+        & $finishJob 'Subscriptions' $Results.Subscriptions
     }
     catch {
         Write-Warning "[AzureScout] Subscription processing failed and was skipped: $($_.Exception.Message)"

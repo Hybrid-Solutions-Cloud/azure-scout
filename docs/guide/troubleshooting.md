@@ -71,6 +71,11 @@ Resource Health events, user-assigned identities, the Advisor score, reservation
 and the policy compliance summary. Up to v3.18.23 the same line read
 `Running API Inventory at: <subscription>`.
 
+**After collection**, the run log times each step that turns the data into report sheets:
+`Supplemental job <name> finished: rows=N; elapsed=...` for the diagram, Security Center, policy, Advisor and
+subscription jobs, and `Collector <category>/<name>: status=...; rows=N; elapsed=...` for each collector. Sort
+those lines by elapsed time to see where a long run spent it.
+
 **"Collection gaps: N not read; N partly read; N not applicable or not assessed"** in the run log
 summarises `collection-health.json`. Only *not read* is data Scout tried and failed to get. *Not
 applicable or not assessed* is mostly by design: resource types Azure publishes no detail API for,

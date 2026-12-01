@@ -55,7 +55,7 @@ $ResUCount = 1
 
             # The collect phase attaches the patch response to a typed envelope; this collector
             # remains pure in-memory shaping.
-            $OperationalEnvelope = @($Resources | Where-Object { $_.TYPE -eq 'AZSC/Operational/ArcServerOperationalData' -and $_.id -eq $1.id }) | Select-Object -First 1
+            $OperationalEnvelope = @((Find-AZSCResource -Resources $Resources -Type 'AZSC/Operational/ArcServerOperationalData' -Id $1.id)) | Select-Object -First 1
             $patchData = Get-AZSCSafeProperty -InputObject $OperationalEnvelope -Path 'properties.PatchAssessment'
             $pendingCritical = 'N/A'; $lastPatchTime = 'N/A'
             if ($patchData -and -not (Get-AZSCSafeProperty -InputObject $patchData -Path '__AZSCError') -and -not (Get-AZSCSafeProperty -InputObject $patchData -Path '__AZSCStatus')) {
