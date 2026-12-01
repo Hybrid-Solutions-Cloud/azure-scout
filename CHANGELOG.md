@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.18.24] - 2026-11-30 - the subscription-details step says what it is doing
+
+### Changed
+
+- **The per-subscription details step no longer reads like a second inventory.** Its console line said
+  "Running API Inventory at: <subscription>", which looked as if discovery was starting again. It now reads
+  "Reading subscription details (i of N: health events, identities, Advisor score, reservations, policy
+  compliance): <subscription>" and moves the run's progress line. This step reads data Resource Graph does not
+  hold; it is not a repeat of discovery, and it does not re-read what the governance step reads (policy
+  assignments): it reads the per-assignment compliance summary and custom definitions. The code comment that
+  said otherwise is corrected.
+
 ## [3.18.23] - 2026-11-30 - a permission you do not hold is not a failure, and unread data never reads as good news
 
 ### Fixed

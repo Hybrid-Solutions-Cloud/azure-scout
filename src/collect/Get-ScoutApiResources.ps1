@@ -18,14 +18,14 @@ $ErrorActionPreference = 'Stop'
                               from `Get-ScoutRawInventory -IncludeAdvisories`'s per-
                               recommendation rows, which DO come from Resource Graph)
         ReservationRecommendations   Microsoft.Consumption/reservationRecommendations
-        Policy (assignments/definitions/set-definitions)   Microsoft.PolicyInsights /
-                              Microsoft.Authorization -- Import-Governance
-                              (src/ingest/Import-Governance.ps1) already covers policy
-                              assignment/definition data for the assessment platform via its
-                              own ARG + ambient-token calls; this is kept here only for
-                              feature parity with the legacy per-subscription REST pull the
-                              174-collector engine already depends on, not as a second source
-                              the assessment platform should ALSO consume.
+        Policy (compliance summary + custom definitions)   Microsoft.PolicyInsights /
+                              Microsoft.Authorization -- the per-assignment compliance SUMMARY
+                              (policyStates/latest/summarize) and the custom policy and
+                              policy-set DEFINITIONS (built-in catalog read once per tenant).
+                              This is not a second read of the governance step: that step
+                              (Get-ScoutGovernanceDataset) reads policy ASSIGNMENTS from
+                              Resource Graph's policyresources table, which carries neither
+                              compliance counts nor definitions.
         ArcSites              Microsoft.Edge/sites (AB#6801) -- a normal, non-extension ARM
                               resource that can be created at subscription or resource-group
                               scope, but Resource Graph's supported-type reference does not list
@@ -334,6 +334,9 @@ function Get-ScoutApiResources {
         return , $kept
     }
 
+    $apiSweepPosition = 0
+    $apiSweepTotal = @($Subscriptions).Count
+    $apiSweepCanReport = Get-Command Update-ScoutRunProgressCount -ErrorAction SilentlyContinue
     $results = foreach ($subscription in $Subscriptions) {
         $subId   = $subscription.id
         $subName = if ($subscription.PSObject.Properties['name']) { $subscription.name } else { $subId }
@@ -352,8 +355,15 @@ function Get-ScoutApiResources {
             Write-Verbose "Get-ScoutApiResources: reading policy definitions for subscription '$subName'."
         }
         else {
-            Write-Host 'Running API Inventory at: ' -NoNewline
+            # Said plainly: this is not a second inventory. Discovery (Resource Graph) is long done;
+            # this step reads per-subscription data Resource Graph does not hold (#110 follow-up --
+            # "Running API Inventory" read as if the whole inventory was starting again).
+            $apiSweepPosition++
+            Write-Host ('Reading subscription details ({0} of {1}: health events, identities, Advisor score, reservations, policy compliance): ' -f $apiSweepPosition, $apiSweepTotal) -NoNewline
             Write-Host $subName -ForegroundColor Cyan
+            if ($null -ne $apiSweepCanReport) {
+                Update-ScoutRunProgressCount -Done ($apiSweepPosition - 1) -Total $apiSweepTotal -Unit 'subscriptions' -What 'subscription details'
+            }
         }
 
         $fieldStatus                = [ordered]@{}
