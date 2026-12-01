@@ -211,6 +211,9 @@ function Get-ScoutOperationalCollectorEnrichment {
         }
     }
 
+    # The run's top progress line (Write-ScoutProgress.ps1); absent when this file is loaded on its own.
+    $RunProgressCommand = Get-Command Update-ScoutRunProgressCount -ErrorAction SilentlyContinue
+
     function Start-ScoutOperationalRequest {
         param([Parameter(Mandatory)][string]$Dataset, [switch]$Dynamic)
         if ($Dynamic.IsPresent) { $ProgressState.Planned++ }
@@ -242,6 +245,9 @@ function Get-ScoutOperationalCollectorEnrichment {
         else {
             Write-Progress -Id 3 -ParentId 2 -Activity 'Operational enrichment' `
                 -Status $progressStatus -PercentComplete $percent
+        }
+        if ($null -ne $RunProgressCommand) {
+            Update-ScoutRunProgressCount -Done $ProgressState.Completed -Total $ProgressState.Planned -What $Dataset
         }
         Write-ScoutOperationalDetail -Level VERBOSE -Message (
             'Operational request finished: dataset={0}; status={1}; attempts={2}; elapsed={3}; completed={4}; planned={5}; unavailable={6}' -f
@@ -532,7 +538,7 @@ function Get-ScoutOperationalCollectorEnrichment {
                 while ($true) {
                     try {
                         $response = Invoke-WebRequest -Uri ($using:baseUrl + $path) -Method GET -Headers @{ Authorization = $using:authorization } -TimeoutSec 120 -ErrorAction Stop
-                        $content = [string]$response.Content
+                        $content = if ($response.Content -is [byte[]]) { [System.Text.Encoding]::UTF8.GetString($response.Content) } else { [string]$response.Content }
                         $parsed = if ([string]::IsNullOrWhiteSpace($content)) { $null } else { $content | ConvertFrom-Json }
                         [pscustomobject]@{ Path = $path; Ok = $true; Value = $parsed }
                         break
@@ -560,6 +566,153 @@ function Get-ScoutOperationalCollectorEnrichment {
         return $results
     }
 
+    function Get-ScoutOperationalParallelRequest {
+        <#
+            The per-machine and per-NIC reads below (VM metrics and replication eligibility, Arc policy
+            state, NIC effective rules and routes) used to run one at a time: on a 90-subscription tenant
+            with 135 VMs, 352 Arc machines and 1,401 NICs that was about 3,600 requests in series, the
+            NIC ones being asynchronous POSTs that ARM answers 202 and has to be polled. This fetches
+            them 8 at a time first, GET or POST, following a 202 the way Invoke-ScoutOperationalArm
+            does (poll the Location / Azure-AsyncOperation URL once a second, up to 30 times).
+
+            Input: objects with Key, Path, Method ('GET'/'POST'), Payload (string or $null), PollAsync
+            (bool) and NotFoundOk (bool). Output: a map Key -> @{ Kind = 'Ok' | 'NotFound'; Content =
+            the raw response text }. The text is parsed on the caller's thread with
+            ConvertFrom-ScoutTolerantJson, exactly as the sequential path parses it. Anything that did
+            not answer cleanly (throttled past three tries, a 4xx, a timeout, an unfinished 202) is
+            simply absent, and the caller sends it through Invoke-ScoutOperationalArm, which owns
+            retries, warnings and health. No behaviour depends on this pass; it only removes waiting.
+        #>
+        param([AllowEmptyCollection()][object[]]$Requests)
+        $results = @{}
+        $work = @($Requests | Where-Object { $null -ne $_ -and -not [string]::IsNullOrWhiteSpace([string]$_.Path) })
+        if ($work.Count -lt 2) { return $results }
+        $restCommand = Get-Command Invoke-AzRestMethod -ErrorAction SilentlyContinue
+        if ($null -eq $restCommand -or $restCommand.CommandType -ne 'Cmdlet') { return $results }
+        try {
+            $armUrl = 'https://management.azure.com/'
+            $context = Get-AzContext -ErrorAction SilentlyContinue
+            if ($null -ne $context -and $null -ne $context.PSObject.Properties['Environment'] -and $null -ne $context.Environment -and
+                $null -ne $context.Environment.PSObject.Properties['ResourceManagerUrl'] -and
+                -not [string]::IsNullOrWhiteSpace([string]$context.Environment.ResourceManagerUrl)) {
+                $armUrl = [string]$context.Environment.ResourceManagerUrl
+            }
+            $tokenParams = @{ ResourceUrl = $armUrl; AsSecureString = $true; ErrorAction = 'Stop'; WarningAction = 'SilentlyContinue' }
+            if ($null -ne $context -and $null -ne $context.PSObject.Properties['Tenant'] -and $null -ne $context.Tenant -and
+                -not [string]::IsNullOrWhiteSpace([string]$context.Tenant.Id)) { $tokenParams['TenantId'] = [string]$context.Tenant.Id }
+            $token = Get-AzAccessToken @tokenParams
+            $authorization = 'Bearer ' + ($token.Token | ConvertFrom-SecureString -AsPlainText)
+        }
+        catch {
+            Write-ScoutOperationalDetail -Level VERBOSE -Message "Operational parallel requests skipped, no ARM token: $($_.Exception.Message)"
+            return $results
+        }
+        $baseUrl = $armUrl.TrimEnd('/')
+        $shipped = @($work | ForEach-Object {
+                [pscustomobject]@{
+                    Key = [string]$_.Key; Path = [string]$_.Path; Method = [string]$_.Method
+                    Payload = $_.Payload; PollAsync = [bool]$_.PollAsync; NotFoundOk = [bool]$_.NotFoundOk
+                }
+            })
+        $timer = [System.Diagnostics.Stopwatch]::StartNew()
+        try {
+            $shipped | ForEach-Object -ThrottleLimit 8 -Parallel {
+                $request = $_
+                $headers = @{ Authorization = $using:authorization }
+                $uri = if ($request.Path -match '^https?://') { $request.Path } else { $using:baseUrl + $request.Path }
+                $outcome = $null
+                for ($attempt = 1; $attempt -le 3 -and $null -eq $outcome; $attempt++) {
+                    try {
+                        $send = @{ Uri = $uri; Method = $request.Method; Headers = $headers; TimeoutSec = 120; SkipHttpErrorCheck = $true; ErrorAction = 'Stop' }
+                        if ($request.Method -eq 'POST') {
+                            $send['ContentType'] = 'application/json'
+                            if ($null -ne $request.Payload) { $send['Body'] = [string]$request.Payload }
+                        }
+                        $response = Invoke-WebRequest @send
+                        $status = [int]$response.StatusCode
+                        if ($status -eq 202 -and $request.PollAsync) {
+                            $location = $null
+                            foreach ($name in 'Location', 'Azure-AsyncOperation') {
+                                if ($response.Headers.ContainsKey($name)) { $location = [string]@($response.Headers[$name])[0]; break }
+                            }
+                            if ([string]::IsNullOrWhiteSpace($location)) { break }
+                            for ($poll = 1; $poll -le 30; $poll++) {
+                                Start-Sleep -Milliseconds 1000
+                                $response = Invoke-WebRequest -Uri $location -Method GET -Headers $headers -TimeoutSec 120 -SkipHttpErrorCheck -ErrorAction Stop
+                                $status = [int]$response.StatusCode
+                                if ($status -ne 202) { break }
+                            }
+                        }
+                        if ($status -ge 200 -and $status -lt 300 -and $status -ne 202) {
+                            # A response without a text content type comes back as bytes; [string] on a
+                            # byte[] would give "123 34 ...", so decode it.
+                            $text = if ($response.Content -is [byte[]]) { [System.Text.Encoding]::UTF8.GetString($response.Content) } else { [string]$response.Content }
+                            $outcome = [pscustomobject]@{ Key = $request.Key; Kind = 'Ok'; Content = $text }
+                        }
+                        elseif ($status -eq 404 -and $request.NotFoundOk) {
+                            $outcome = [pscustomobject]@{ Key = $request.Key; Kind = 'NotFound'; Content = $null }
+                        }
+                        elseif ($status -in @(429, 500, 502, 503, 504) -and $attempt -lt 3) {
+                            $wait = 1000 * $attempt
+                            foreach ($name in 'Retry-After', 'x-ms-ratelimit-microsoft.costmanagement-entity-retry-after') {
+                                if ($response.Headers.ContainsKey($name)) {
+                                    $seconds = 0
+                                    if ([int]::TryParse([string]@($response.Headers[$name])[0], [ref]$seconds)) { $wait = [Math]::Max($wait, [Math]::Min(60, $seconds) * 1000) }
+                                }
+                            }
+                            Start-Sleep -Milliseconds $wait
+                        }
+                        else { break }
+                    }
+                    catch {
+                        if ($attempt -ge 3 -or [string]$_.Exception.Message -notmatch '(?i)timed out|HttpClient\.Timeout|error occurred while sending|connection') { break }
+                        Start-Sleep -Milliseconds (1000 * $attempt)
+                    }
+                }
+                if ($null -ne $outcome) { $outcome }
+            } | ForEach-Object {
+                $results[[string]$_.Key] = $_
+                if ($null -ne $RunProgressCommand) {
+                    Update-ScoutRunProgressCount -Done $results.Count -Total $work.Count -Unit 'answered' -What 'fetching VM, Arc and NIC details 8 at a time'
+                }
+            }
+        }
+        catch {
+            Write-ScoutOperationalDetail -Level VERBOSE -Message "Operational parallel requests unavailable: $($_.Exception.Message)"
+        }
+        Write-ScoutOperationalDetail -Level VERBOSE -Message ('Operational parallel requests: {0} of {1} answered 8-wide in {2} ms; the rest go through the sequential path.' -f $results.Count, $work.Count, $timer.ElapsedMilliseconds)
+        return $results
+    }
+
+    function Use-ScoutOperationalPrefetch {
+        <#
+            Return the prefetched answer for Key as Invoke-ScoutOperationalArm would have returned it
+            (parsed content, or the NotConfigured marker for an accepted 404), recording the request in
+            the progress count and run log the same way. Without a prefetched answer, run Fallback --
+            the ordinary sequential call.
+        #>
+        param(
+            [Parameter(Mandatory)][hashtable]$Prefetch,
+            [Parameter(Mandatory)][string]$Key,
+            [Parameter(Mandatory)][string]$Dataset,
+            [Parameter(Mandatory)][scriptblock]$Fallback,
+            [switch]$Dynamic
+        )
+        if (-not $Prefetch.ContainsKey($Key)) { return & $Fallback }
+        $answer = $Prefetch[$Key]
+        $prefetchTimer = Start-ScoutOperationalRequest -Dataset $Dataset -Dynamic:$Dynamic
+        if ($answer.Kind -eq 'NotFound') {
+            Complete-ScoutOperationalRequest -Dataset $Dataset -Timer $prefetchTimer -Status NotConfigured
+            return [PSCustomObject]@{ __AZSCStatus = 'NotConfigured' }
+        }
+        $parsed = if ([string]::IsNullOrWhiteSpace([string]$answer.Content)) { $null } else { ConvertFrom-ScoutTolerantJson -Json ([string]$answer.Content) }
+        Complete-ScoutOperationalRequest -Dataset $Dataset -Timer $prefetchTimer -Status Success
+        return $parsed
+    }
+
+    # Built on the first patch-summary lookup; see ConvertTo-ScoutPatchAssessmentSummary.
+    $PatchAssessmentIndex = @{ Map = $null }
+
     function ConvertTo-ScoutPatchAssessmentSummary {
         <#
             Shapes the Azure Update Manager `patchassessmentresources` row for one machine into the
@@ -584,12 +737,23 @@ function Get-ScoutOperationalCollectorEnrichment {
             [AllowEmptyCollection()][object[]]$Resources
         )
 
-        $Prefix = "$MachineId/patchAssessmentResults/"
-        $Row = @($Resources | Where-Object {
-            $RowId = [string](Get-ScoutValue $_ @('id', 'ID'))
-            $RowType = [string](Get-ScoutValue $_ @('type', 'TYPE'))
-            $RowId -like "$Prefix*" -and $RowType -notlike '*/softwarepatches'
-        } | Select-Object -First 1)
+        # The lookup used to filter the WHOLE inventory once per machine (and, for a machine with no
+        # row, to the end of it): 487 machines x a large inventory held a live run at one busy core
+        # for many minutes with nothing logged. The rows are indexed once, by the machine id in front
+        # of '/patchAssessmentResults/', keeping the first match exactly as Select-Object -First 1
+        # did and comparing without regard to case as -like did.
+        if ($null -eq $PatchAssessmentIndex.Map) {
+            $PatchAssessmentIndex.Map = [System.Collections.Generic.Dictionary[string, object]]::new([System.StringComparer]::OrdinalIgnoreCase)
+            foreach ($Candidate in @($Resources)) {
+                $CandidateId = [string](Get-ScoutValue $Candidate @('id', 'ID'))
+                $Marker = $CandidateId.IndexOf('/patchAssessmentResults/', [System.StringComparison]::OrdinalIgnoreCase)
+                if ($Marker -lt 0) { continue }
+                if ([string](Get-ScoutValue $Candidate @('type', 'TYPE')) -like '*/softwarepatches') { continue }
+                $OwnerId = $CandidateId.Substring(0, $Marker)
+                if (-not $PatchAssessmentIndex.Map.ContainsKey($OwnerId)) { $PatchAssessmentIndex.Map[$OwnerId] = $Candidate }
+            }
+        }
+        $Row = @(if ($PatchAssessmentIndex.Map.ContainsKey($MachineId)) { $PatchAssessmentIndex.Map[$MachineId] })
 
         if ($Row.Count -eq 0) {
             return [PSCustomObject]@{ __AZSCStatus = 'NotAssessed' }
@@ -744,6 +908,37 @@ function Get-ScoutOperationalCollectorEnrichment {
     # request per machine. The response is split back into the exact per-resource cost row shape.
     $VmCostById = Get-ScoutBatchedCostByResource -InputResources $VirtualMachines -Dataset 'VirtualMachine.EstimatedCost'
     $ArcCostById = Get-ScoutBatchedCostByResource -InputResources $ArcMachines -Dataset 'ARCServers.EstimatedCost'
+
+    # Fetch the independent per-machine and per-NIC reads 8 at a time up front (see
+    # Get-ScoutOperationalParallelRequest). The loops below are unchanged except that each call first
+    # looks for its prefetched answer; whatever is missing is read one at a time exactly as before.
+    $OperationalPrefetchRequests = [System.Collections.Generic.List[object]]::new()
+    foreach ($Vm in $VirtualMachines) {
+        $Id = [string](Get-ScoutValue $Vm @('id', 'ID'))
+        if ([string]::IsNullOrWhiteSpace($Id)) { continue }
+        $BaseMetric = "$Id/providers/microsoft.insights/metrics?api-version=2019-07-01&timespan=$MetricStart/$MetricNow&interval=P1D&aggregation=Average"
+        $SubscriptionId = [string](Get-ScoutValue $Vm @('subscriptionId'))
+        $VmName = [string](Get-ScoutValue $Vm @('name', 'NAME'))
+        $OperationalPrefetchRequests.Add([pscustomobject]@{ Key = "elig|$Id"; Path = "/subscriptions/$SubscriptionId/providers/Microsoft.RecoveryServices/replicationEligibilityResults/${VmName}?api-version=2022-10-01"; Method = 'GET'; Payload = $null; PollAsync = $false; NotFoundOk = $true })
+        $OperationalPrefetchRequests.Add([pscustomobject]@{ Key = "cpu|$Id"; Path = "$BaseMetric&metricnames=Percentage+CPU"; Method = 'GET'; Payload = $null; PollAsync = $false; NotFoundOk = $true })
+        $OperationalPrefetchRequests.Add([pscustomobject]@{ Key = "mem|$Id"; Path = "$BaseMetric&metricnames=Available+Memory+Bytes"; Method = 'GET'; Payload = $null; PollAsync = $false; NotFoundOk = $true })
+    }
+    foreach ($Arc in $ArcMachines) {
+        $Id = [string](Get-ScoutValue $Arc @('id', 'ID'))
+        if ([string]::IsNullOrWhiteSpace($Id)) { continue }
+        $SubId = [string](Get-ScoutValue $Arc @('subscriptionId'))
+        $OperationalPrefetchRequests.Add([pscustomobject]@{ Key = "arcpolicy|$Id"; Path = "/subscriptions/$SubId/providers/Microsoft.PolicyInsights/policyStates/latest/queryResults?api-version=2019-10-01&`$filter=resourceId eq '$Id'&`$top=100"; Method = 'POST'; Payload = '{}'; PollAsync = $false; NotFoundOk = $false })
+    }
+    foreach ($Nic in $NetworkInterfaces) {
+        $Id = [string](Get-ScoutValue $Nic @('id', 'ID'))
+        if ([string]::IsNullOrWhiteSpace($Id)) { continue }
+        $nicProperties = Get-ScoutValue $Nic @('properties')
+        if ($null -ne $nicProperties -and ((Get-ScoutValue $nicProperties @('privateEndpoint')) -or -not (Get-ScoutValue $nicProperties @('virtualMachine')))) { continue }
+        $OperationalPrefetchRequests.Add([pscustomobject]@{ Key = "nsg|$Id"; Path = "$Id/effectiveNetworkSecurityGroups?api-version=2025-05-01"; Method = 'POST'; Payload = $null; PollAsync = $true; NotFoundOk = $false })
+        $OperationalPrefetchRequests.Add([pscustomobject]@{ Key = "routes|$Id"; Path = "$Id/effectiveRouteTable?api-version=2025-05-01"; Method = 'POST'; Payload = $null; PollAsync = $true; NotFoundOk = $false })
+    }
+    $OperationalPrefetch = Get-ScoutOperationalParallelRequest -Requests $OperationalPrefetchRequests.ToArray()
+
     foreach ($Vm in $VirtualMachines) {
         $Id = [string](Get-ScoutValue $Vm @('id', 'ID'))
         if ([string]::IsNullOrWhiteSpace($Id)) { continue }
@@ -753,7 +948,9 @@ function Get-ScoutOperationalCollectorEnrichment {
         $SubscriptionId = [string](Get-ScoutValue $Vm @('subscriptionId'))
         $VmName = [string](Get-ScoutValue $Vm @('name', 'NAME'))
         # 404 here means ASR has never evaluated this VM -- expected for most VMs, not a defect.
-        $Eligibility = Invoke-ScoutOperationalArm -Dataset 'VirtualMachine.ReplicationEligibility' -ParentId $Id -QuietNotFound -Path "/subscriptions/$SubscriptionId/providers/Microsoft.RecoveryServices/replicationEligibilityResults/${VmName}?api-version=2022-10-01"
+        $Eligibility = Use-ScoutOperationalPrefetch -Prefetch $OperationalPrefetch -Key "elig|$Id" -Dataset 'VirtualMachine.ReplicationEligibility' -Fallback {
+            Invoke-ScoutOperationalArm -Dataset 'VirtualMachine.ReplicationEligibility' -ParentId $Id -QuietNotFound -Path "/subscriptions/$SubscriptionId/providers/Microsoft.RecoveryServices/replicationEligibilityResults/${VmName}?api-version=2022-10-01"
+        }
         if (-not $VaultsBySubscription.ContainsKey($SubscriptionId)) {
             $VaultsBySubscription[$SubscriptionId] = Invoke-ScoutOperationalArm -Dataset 'VirtualMachine.ReplicationVaults' -ParentId $Id -Path "/subscriptions/$SubscriptionId/providers/Microsoft.RecoveryServices/vaults?api-version=2023-04-01"
         }
@@ -779,8 +976,12 @@ function Get-ScoutOperationalCollectorEnrichment {
             }
         }
         $Properties = @{
-            CpuMetrics = Invoke-ScoutOperationalArm -Dataset 'VirtualMachine.CpuMetrics' -ParentId $Id -QuietNotFound -Path "$BaseMetric&metricnames=Percentage+CPU"
-            MemoryMetrics = Invoke-ScoutOperationalArm -Dataset 'VirtualMachine.MemoryMetrics' -ParentId $Id -QuietNotFound -Path "$BaseMetric&metricnames=Available+Memory+Bytes"
+            CpuMetrics = Use-ScoutOperationalPrefetch -Prefetch $OperationalPrefetch -Key "cpu|$Id" -Dataset 'VirtualMachine.CpuMetrics' -Fallback {
+                Invoke-ScoutOperationalArm -Dataset 'VirtualMachine.CpuMetrics' -ParentId $Id -QuietNotFound -Path "$BaseMetric&metricnames=Percentage+CPU"
+            }
+            MemoryMetrics = Use-ScoutOperationalPrefetch -Prefetch $OperationalPrefetch -Key "mem|$Id" -Dataset 'VirtualMachine.MemoryMetrics' -Fallback {
+                Invoke-ScoutOperationalArm -Dataset 'VirtualMachine.MemoryMetrics' -ParentId $Id -QuietNotFound -Path "$BaseMetric&metricnames=Available+Memory+Bytes"
+            }
             ReplicationEligibility = $Eligibility
             ReplicationProtectedItems = $ProtectedItems
             EstimatedCost = if ($VmCostById.ContainsKey($Id.ToLowerInvariant())) { $VmCostById[$Id.ToLowerInvariant()] } else { [pscustomobject]@{ properties = [pscustomobject]@{ rows = @() } } }
@@ -807,7 +1008,9 @@ function Get-ScoutOperationalCollectorEnrichment {
         ConvertTo-ScoutOperationalEnvelope -Type 'AZSC/Operational/ArcServerOperationalData' -Parent $Arc -Properties @{ PatchAssessment = $Patch }
 
         $SubId = [string](Get-ScoutValue $Arc @('subscriptionId'))
-        $Policy = Invoke-ScoutOperationalArm -Dataset 'ARCServers.PolicyCompliance' -ParentId $Id -Method POST -Path "/subscriptions/$SubId/providers/Microsoft.PolicyInsights/policyStates/latest/queryResults?api-version=2019-10-01&`$filter=resourceId eq '$Id'&`$top=100" -Payload '{}'
+        $Policy = Use-ScoutOperationalPrefetch -Prefetch $OperationalPrefetch -Key "arcpolicy|$Id" -Dataset 'ARCServers.PolicyCompliance' -Fallback {
+            Invoke-ScoutOperationalArm -Dataset 'ARCServers.PolicyCompliance' -ParentId $Id -Method POST -Path "/subscriptions/$SubId/providers/Microsoft.PolicyInsights/policyStates/latest/queryResults?api-version=2019-10-01&`$filter=resourceId eq '$Id'&`$top=100" -Payload '{}'
+        }
         # Arc-enabled servers (Microsoft.HybridCompute/machines) do not publish guest-OS metrics
         # through the ARM Insights metrics API at all -- that endpoint only ever exposes host-level
         # platform metrics, and Arc has no Azure-managed host layer. Guest CPU/memory for Arc is only
@@ -846,18 +1049,22 @@ function Get-ScoutOperationalCollectorEnrichment {
             }
             continue
         }
-        $effectiveNsgs = Invoke-ScoutOperationalArm `
-            -Dataset 'NetworkInterface.EffectiveNetworkSecurityGroups' `
-            -ParentId $Id `
-            -Method POST `
-            -PollAsync `
-            -Path "$Id/effectiveNetworkSecurityGroups?api-version=2025-05-01"
-        $effectiveRoutes = Invoke-ScoutOperationalArm `
-            -Dataset 'NetworkInterface.EffectiveRouteTable' `
-            -ParentId $Id `
-            -Method POST `
-            -PollAsync `
-            -Path "$Id/effectiveRouteTable?api-version=2025-05-01"
+        $effectiveNsgs = Use-ScoutOperationalPrefetch -Prefetch $OperationalPrefetch -Key "nsg|$Id" -Dataset 'NetworkInterface.EffectiveNetworkSecurityGroups' -Fallback {
+            Invoke-ScoutOperationalArm `
+                -Dataset 'NetworkInterface.EffectiveNetworkSecurityGroups' `
+                -ParentId $Id `
+                -Method POST `
+                -PollAsync `
+                -Path "$Id/effectiveNetworkSecurityGroups?api-version=2025-05-01"
+        }
+        $effectiveRoutes = Use-ScoutOperationalPrefetch -Prefetch $OperationalPrefetch -Key "routes|$Id" -Dataset 'NetworkInterface.EffectiveRouteTable' -Fallback {
+            Invoke-ScoutOperationalArm `
+                -Dataset 'NetworkInterface.EffectiveRouteTable' `
+                -ParentId $Id `
+                -Method POST `
+                -PollAsync `
+                -Path "$Id/effectiveRouteTable?api-version=2025-05-01"
+        }
         ConvertTo-ScoutOperationalEnvelope -Type 'AZSC/Operational/NetworkInterface' -Parent $Nic -Properties @{
             EffectiveNetworkSecurityGroups = $effectiveNsgs
             EffectiveRouteTable            = $effectiveRoutes

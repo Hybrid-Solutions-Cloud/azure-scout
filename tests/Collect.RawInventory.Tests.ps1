@@ -1228,3 +1228,98 @@ Describe 'Get-ScoutRawInventory -- discovery of everything deployed (AB#9300)' {
         $script:crossCheckCalled | Should -BeFalse
     }
 }
+
+Describe 'Get-ScoutRawInventory -- ARG response payload too large recovery' {
+    BeforeAll {
+        # A Search-AzGraph stand-in whose response size is proportional to subscriptions x page
+        # size: a call over $script:payloadLimit "rows" fails the way the service does, with the
+        # error code only in the error details (the exception message is just the generic
+        # BadRequest text). Rows are served from a fixed ordered set with SkipToken paging.
+        function New-ScoutPayloadTooLargeError {
+            $exception = [System.InvalidOperationException]::new("Operation returned an invalid status code 'BadRequest'")
+            $record = [System.Management.Automation.ErrorRecord]::new($exception, 'BadRequest', [System.Management.Automation.ErrorCategory]::InvalidResult, $null)
+            $record.ErrorDetails = [System.Management.Automation.ErrorDetails]::new('{"error":{"code":"BadRequest","details":[{"code":"ResponsePayloadTooLarge","message":"Response payload size is 22483625, and has exceeded the limit of 16777216."}]}}')
+            return $record
+        }
+    }
+
+    BeforeEach {
+        $script:argCalls = [System.Collections.Generic.List[object]]::new()
+        $script:payloadLimit = 100
+        $script:rowsPerSubscription = 60
+        $script:alwaysFailSubscription = $null
+        $script:genericFailureSubscription = $null
+        function Search-AzGraph {
+            [Diagnostics.CodeAnalysis.SuppressMessage('PSReviewUnusedParameter', '', Justification = 'Mock/shadow function must declare the full real-cmdlet signature so PowerShell parameter binding accepts every argument the code under test passes; not every parameter is exercised by this test.')]
+            param([string] $Query, [int] $First, [string] $SkipToken, [string] $ManagementGroup, [string[]] $Subscription, [string] $ErrorAction)
+            if ($Query -notmatch '^resources\b') { return @() }
+            $script:argCalls.Add([pscustomobject]@{ First = $First; Subscriptions = @($Subscription); SkipToken = $SkipToken })
+            if ($script:genericFailureSubscription -and @($Subscription) -contains $script:genericFailureSubscription) {
+                throw "Operation returned an invalid status code 'BadRequest'"
+            }
+            if (@($Subscription).Count * $First -gt $script:payloadLimit -or ($script:alwaysFailSubscription -and @($Subscription) -contains $script:alwaysFailSubscription)) {
+                throw (New-ScoutPayloadTooLargeError)
+            }
+            $all = foreach ($sub in @($Subscription) | Sort-Object) {
+                foreach ($n in 1..$script:rowsPerSubscription) { [pscustomobject]@{ id = ('/subscriptions/{0}/resources/r{1:D3}' -f $sub, $n); subscriptionId = $sub } }
+            }
+            $all = @($all | Sort-Object id)
+            $skip = if ($SkipToken) { [int]$SkipToken } else { 0 }
+            $page = @($all | Select-Object -Skip $skip -First $First)
+            $next = if (($skip + $First) -lt $all.Count) { [string]($skip + $First) } else { $null }
+            Add-Member -InputObject $page -NotePropertyName SkipToken -NotePropertyValue $next -Force
+            return , $page
+        }
+    }
+
+    It 'splits the subscription batch when the smallest page still exceeds the limit, with no duplicate or lost rows' {
+        $subs = @('sub-a', 'sub-b', 'sub-c', 'sub-d')
+        $result = Get-ScoutRawInventory -SubscriptionIds $subs -WarningAction SilentlyContinue
+
+        $rows = @($result.Resources | Where-Object { $_.id -like '/subscriptions/sub-*' })
+        $rows.Count | Should -Be (4 * 60)
+        @($rows.id | Select-Object -Unique).Count | Should -Be $rows.Count -Because 'a restart or split must not duplicate rows'
+        foreach ($sub in $subs) { @($rows | Where-Object subscriptionId -eq $sub).Count | Should -Be 60 }
+
+        $calls = @($script:argCalls)
+        $calls[0].Subscriptions.Count | Should -Be 4 -Because 'the first attempt is the whole batch at the full page size'
+        $calls[0].First | Should -Be 1000
+        @($calls | Where-Object { $_.Subscriptions.Count -eq 2 }).Count | Should -BeGreaterThan 0 -Because 'the batch was split in halves'
+        @($calls | Where-Object { $_.SkipToken } | Where-Object { $_.Subscriptions.Count -gt 2 }).Count | Should -Be 0 -Because 'no SkipToken is reused after a failed attempt'
+    }
+
+    It 'recovers with a smaller page and never carries a SkipToken across a page-size change' {
+        $script:payloadLimit = 70      # one subscription: page 62 passes, 125 and above fail
+        $result = Get-ScoutRawInventory -SubscriptionIds @('sub-a') -WarningAction SilentlyContinue
+
+        $rows = @($result.Resources | Where-Object { $_.id -like '/subscriptions/sub-*' })
+        $rows.Count | Should -Be 60
+        @($rows.id | Select-Object -Unique).Count | Should -Be 60
+        @($script:argCalls | ForEach-Object First) | Should -Be @(1000, 500, 250, 125, 62)
+        @($script:argCalls | Where-Object SkipToken).Count | Should -Be 0 -Because 'all 60 rows fit one 62-row page'
+    }
+
+    It 'reports a single subscription that still fails at the minimum page size, and keeps the others' {
+        $script:alwaysFailSubscription = 'sub-bad'
+        $result = Get-ScoutRawInventory -SubscriptionIds @('sub-a', 'sub-bad') -WarningAction SilentlyContinue
+
+        $rows = @($result.Resources | Where-Object { $_.id -like '/subscriptions/sub-*' })
+        @($rows | Where-Object subscriptionId -eq 'sub-a').Count | Should -Be 60
+        @($rows | Where-Object subscriptionId -eq 'sub-bad').Count | Should -Be 0
+        $health = @($result.CollectionHealth | Where-Object { $_.PSObject.Properties['Dataset'] -and $_.Dataset -eq 'Resources' })
+        $health.Count | Should -Be 1
+        $health[0].Status | Should -Be 'Unavailable'
+        $health[0].Reason | Should -Match 'ResponsePayloadTooLarge'
+        $last = @($script:argCalls)[-1]
+        $last.Subscriptions | Should -Be @('sub-bad')
+        $last.First | Should -Be 50 -Because 'the failing subscription was tried at the minimum page size before giving up'
+    }
+
+    It 'does not retry or split a BadRequest that is not a payload-size failure' {
+        $script:genericFailureSubscription = 'sub-a'
+        $result = Get-ScoutRawInventory -SubscriptionIds @('sub-a', 'sub-b') -WarningAction SilentlyContinue
+
+        @($script:argCalls).Count | Should -Be 1
+        @($result.CollectionHealth | Where-Object { $_.PSObject.Properties['Dataset'] -and $_.Dataset -eq 'Resources' }).Count | Should -Be 1
+    }
+}

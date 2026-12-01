@@ -1352,6 +1352,9 @@ function ConvertFrom-ScoutInventory {
         $parentPath = $uri.Substring(0, $marker)
         $schemeEnd = $parentPath.IndexOf('/subscriptions/', [StringComparison]::OrdinalIgnoreCase)
         if ($schemeEnd -gt 0) { $parentPath = $parentPath.Substring($schemeEnd) }
+        # A resource deleted between discovery and this read no longer exists: it is neither checked nor
+        # unread, so it is left out of the coverage figures altogether (#110).
+        if ([string]$operation.Status -eq 'ParentDeleted') { continue }
         if ([string]$operation.Status -notin 'Success', 'Empty') { [void]$unreadParents.Add($parentPath); continue }
         [void]$checkedParents.Add($parentPath)
     }
@@ -1471,6 +1474,8 @@ function ConvertFrom-ScoutInventory {
                 elseif ($operation.PSObject.Properties['Uri'] -and $operation.Uri) { $parentKey = ([string] $operation.Uri).Split('?')[0].ToLowerInvariant() }
                 elseif ($operation.PSObject.Properties['SubscriptionId'] -and $operation.SubscriptionId) { $parentKey = "/subscriptions/$(([string] $operation.SubscriptionId).ToLowerInvariant())" }
                 if (-not $parentKey) { continue }
+                # A parent deleted after discovery was not asked about in any meaningful sense (#110).
+                if ([string] $operation.Status -eq 'ParentDeleted') { continue }
                 if (-not $index.ContainsKey($family)) { $index[$family] = @{} }
                 $bits = switch ([string] $operation.Status) {
                     'Success'       { 1 }

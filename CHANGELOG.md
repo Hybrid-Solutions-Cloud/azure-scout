@@ -7,6 +7,66 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.18.22] - 2026-11-30 - large tenants: faster scans, nothing silently lost, and a progress line that says what is happening
+
+### Changed
+
+- **Progress shows what the run is doing (#110).** The top-level progress line sat at 4% for the whole
+  extraction (hours on a large tenant) and jumped to 10% at the end, and the step detail lived on child records
+  that PowerShell 7's default progress view does not show. The top line now reads, for example,
+  `42% · step 4/7 operational enrichment — NetworkInterface.EffectiveRouteTable — 1,830 of 3,600 requests · 2h41m elapsed`:
+  the step and its place among seven, a done/total count inside the long steps (per-resource reads, Sentinel
+  ingestion queries, the per-subscription security sweep, operational enrichment), and the elapsed time. The
+  percentage never moves backwards and is re-weighted to where the time goes: extraction is 4-70% (each step a
+  share sized from a live 90-subscription run), processing and reporting 70-95%. Each step change is also written
+  to the run log as `Progress: ...`.
+
+### Fixed
+
+- **Completeness: every dataset says whether all of its reads answered (#104).** Governance, PIM, per-resource ARM
+  sweeps, diagnostic coverage, per-subscription REST reads and typed Resource Graph queries record `...Complete` /
+  `...Available` with a `...Reason`; rules declare `completeGate`, so a Pass or Fail that partial data could overturn reads
+  Not assessed with the reason, and partial datasets get a Partial collection-health row. Drift history in combined
+  runs now compares runs.
+- **Storage child sweep stalled on unresponsive accounts (#107).** Blob containers, file shares, queues and
+  tables were read one storage account at a time, so an account whose control-plane list hung held the whole
+  sweep for a full HTTP timeout (about five minutes with Az's own retries), once per dataset. The four lists
+  now join the per-parent parallel batch (eight requests at a time), and a request that waits out the HTTP
+  client timeout is not retried again by the fetch loop.
+- **Premium general-purpose storage accounts were asked for files, queues and tables (#108).** A `Storage` or
+  `StorageV2` account on a Premium SKU holds page blobs only; it is now asked about blob containers only. Any
+  other `FeatureNotSupportedForAccount` answer from a storage list is recorded as an answered `Empty` list instead
+  of a failure and a warning, so it does not make the dataset incomplete.
+- **Per-workspace reads ran one at a time.** Log Analytics linked services, saved searches and tables, Sentinel
+  data connectors, Application Insights proactive detection and AVD applications join the per-parent parallel
+  batch (about 20 minutes one at a time on a 211-workspace estate). The Sentinel ingestion query (a 30-day
+  `union *` per workspace, minutes on a busy one) is sent eight at a time with a 300-second client timeout and
+  applied in workspace order.
+- **Operational enrichment ran one request at a time.** VM CPU/memory metrics and replication eligibility, Arc
+  policy compliance, and NIC effective security rules and routes (asynchronous POSTs that ARM answers 202 and
+  must be polled) are fetched eight at a time first, following the 202 the same way; anything that does not
+  answer cleanly goes through the existing one-at-a-time path with its retries, warnings and health. A live
+  plan of 135 VMs, 352 Arc machines and 1,401 NICs was about 3,600 serial requests. The patch-assessment
+  lookup no longer filters the whole inventory once per machine (it held one core for minutes with nothing
+  logged); the rows are indexed once. A response without a text content type is now decoded as UTF-8
+  instead of being turned into a list of byte values.
+- **Resource Graph tables lost to the 16 MB response limit.** A page that failed with `ResponsePayloadTooLarge`
+  was skipped, because the check read only the SDK's generic "BadRequest" message. The error body is now read;
+  the batch restarts with half the page size (down to 50) and then splits the subscription batch. Seen live on
+  `guestconfigurationresources` across 90 subscriptions.
+- **Defender, policy and subscription diagnostic data lost without optional Az modules.** With Az.Security,
+  Az.PolicyInsights or Az.Monitor absent, every subscription logged six "not recognized" warnings and the
+  datasets were empty. The sweep now detects the cmdlets once, warns once naming the missing modules, and reads
+  the same data read-only through ARM REST (`Invoke-AzRestMethod`). The misleading "a test stand-in" verbose
+  message now says when a module is simply not installed.
+- **A denied Sentinel ingestion query was logged as an error.** A workspace that does not let the identity query
+  its logs (HTTP 403) is now a warning and `NotAssessed`, naming the permission to grant (Log Analytics Reader),
+  instead of an ERROR and `Unavailable`.
+- **Expected answers recorded as failures.** An Azure VMware Solution private cloud without iSCSI multipath is an
+  answered `Empty` list. A parent resource deleted between discovery and the child read (404 naming the parent)
+  gets the new operation status `ParentDeleted`, which the completeness counts (#104) and diagnostic coverage
+  leave out: it is neither answered nor unread.
+
 ## [3.18.21] - 2026-11-26 - assessment-only runs collect the same data as combined runs
 
 ### Fixed

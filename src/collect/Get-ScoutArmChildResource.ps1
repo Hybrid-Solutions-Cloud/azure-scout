@@ -983,7 +983,14 @@ function Get-ScoutArmChildResource {
                         break
                     }
                     catch {
-                        if ($transportAttempt -lt $maxTransportAttempts -and [string]$_.Exception.Message -match '(?i)error occurred while sending the request|transport connection|forcibly closed|timed out|TaskCanceled|operation was canceled|connection (was )?(closed|reset|aborted)|No such host is known') {
+                        # A client-side timeout (the request waited the full HttpClient timeout) is NOT
+                        # retried here. A storage account whose control-plane list hangs hangs every time,
+                        # and Invoke-AzRestMethod has already retried it internally -- about five minutes
+                        # per account per dataset, seen live (#107). Dropped connections keep the retry
+                        # budget: they fail fast and usually recover.
+                        $transportMessage = [string]$_.Exception.Message
+                        $isClientTimeout = $transportMessage -match '(?i)HttpClient\.Timeout'
+                        if (-not $isClientTimeout -and $transportAttempt -lt $maxTransportAttempts -and $transportMessage -match '(?i)error occurred while sending the request|transport connection|forcibly closed|timed out|TaskCanceled|operation was canceled|connection (was )?(closed|reset|aborted)|No such host is known') {
                             Start-Sleep -Milliseconds ([int](1000 * [Math]::Pow(2, $transportAttempt - 1)))
                             continue
                         }
@@ -1177,6 +1184,36 @@ function Get-ScoutArmChildResource {
             }
             return $null
         }
+        # A storage account that does not offer the service asked about answers 400
+        # FeatureNotSupportedForAccount ("Queue is not supported for the account"). Test-StorageServiceSupported
+        # keeps the known account shapes from being asked at all; this catches any shape it does not
+        # know. The account has nothing of that kind to read, so it is not a failure (#108).
+        if ($StatusCode -eq 400 -and $DatasetName -like 'Storage*' -and $Message -match '(?i)FeatureNotSupportedForAccount') {
+            Write-ArmChildOperation @Operation -Uri $CurrentPath -Status 'Empty' -Reason "The storage account '$ParentName' does not offer this service, so there is nothing of this kind to list."
+            if ($null -ne $Outcome) { $Outcome['Answered'] = $true }
+            return $null
+        }
+        # An Azure VMware Solution private cloud without iSCSI multipath answers its iscsiPaths list
+        # with 400 "IscsiMultipath is not enabled for private cloud": the feature is off, so there is
+        # nothing to list. Seen live on two private clouds.
+        if ($DatasetName -eq 'AvsIscsiPaths' -and $StatusCode -eq 400 -and $Message -match '(?i)IscsiMultipath is not enabled') {
+            Write-ArmChildOperation @Operation -Uri $CurrentPath -Status 'Empty' -Reason "iSCSI multipath is not enabled on private cloud '$ParentName', so it has no iSCSI paths."
+            if ($null -ne $Outcome) { $Outcome['Answered'] = $true }
+            return $null
+        }
+        # The PARENT itself is gone: it was in the Resource Graph snapshot but was deleted before its
+        # child was read (seen live: short-lived public IPs in a Databricks-managed resource group,
+        # deleted during a 90-minute sweep). ARM answers 404 ResourceNotFound naming the parent. There
+        # is nothing to assess on a resource that no longer exists, so this is not a failure. Its status
+        # is ParentDeleted, which ConvertFrom-ScoutInventory leaves out of the completeness counts (#104)
+        # -- neither answered (it would lower coverage) nor unread (it would make the dataset Partial).
+        if ($StatusCode -eq 404 -and -not [string]::IsNullOrWhiteSpace($ParentName) -and
+            $Message -match '(?i)\b(ResourceNotFound|ParentResourceNotFound)\b' -and
+            $Message -match ("(?i)/" + [regex]::Escape($ParentName) + "'")) {
+            Write-ArmChildOperation @Operation -Uri $CurrentPath -Status 'ParentDeleted' -Reason "'$ParentName' was deleted after discovery; there is nothing left to read."
+            if ($null -ne $Outcome) { $Outcome['Answered'] = $true }
+            return $null
+        }
         if ($NotFoundIsEmpty -and $StatusCode -eq 404) {
             Write-ArmChildOperation @Operation -Uri $CurrentPath -Status 'Empty'
             if ($null -ne $Outcome) { $Outcome['Answered'] = $true }
@@ -1232,6 +1269,28 @@ function Get-ScoutArmChildResource {
 
         $Kind = [string](Get-ArmParentValue -InputObject $Parent -Name @('kind', 'KIND'))
         if ([string]::IsNullOrWhiteSpace($Kind)) { return $true }
+
+        # A Premium-performance general-purpose account (kind Storage or StorageV2, SKU tier Premium,
+        # e.g. Premium_LRS) stores page blobs only: it has no file, queue or table service and no
+        # lifecycle management, and answers 400 FeatureNotSupportedForAccount when asked (#108). The
+        # kind alone cannot tell it apart from a Standard account, so the SKU decides.
+        if ($Kind -in @('Storage', 'StorageV2')) {
+            $Sku = Get-ArmParentValue -InputObject $Parent -Name @('sku', 'SKU')
+            $SkuTier = ''
+            $SkuName = ''
+            if ($Sku -is [System.Collections.IDictionary]) {
+                $SkuTier = [string]$Sku['tier']
+                $SkuName = [string]$Sku['name']
+            }
+            elseif ($null -ne $Sku) {
+                $TierProperty = $Sku.PSObject.Properties['tier']
+                $NameProperty = $Sku.PSObject.Properties['name']
+                if ($TierProperty) { $SkuTier = [string]$TierProperty.Value }
+                if ($NameProperty) { $SkuName = [string]$NameProperty.Value }
+            }
+            if ($SkuTier -ieq 'Premium' -or $SkuName -like 'Premium_*') { return $Service -eq 'Blob' }
+        }
+
         switch ($Service) {
             'Blob'  { return $Kind -in @('Storage', 'StorageV2', 'BlobStorage', 'BlockBlobStorage') }
             'File'  { return $Kind -in @('Storage', 'StorageV2', 'FileStorage') }
@@ -1616,7 +1675,8 @@ function Get-ScoutArmChildResource {
     # record and warning is produced by the single-threaded apply, in the order a sequential sweep
     # would have produced them, so the two modes are indistinguishable except for the clock.
     #
-    # The other datasets (ML, Sentinel, AVD, Storage containers/queues/tables, Backup, Reservations,
+    # The storage child lists (containers, file shares, queues, tables) joined this batch in #107.
+    # The other datasets (ML, Sentinel, AVD, Backup, Reservations,
     # Azure Local) stay sequential on purpose: several make a dependent second call per child (an ML
     # dataset's latest version, an endpoint's deployments), and none is large.
     $ParallelDatasets = @(
@@ -1626,6 +1686,23 @@ function Get-ScoutArmChildResource {
         # Storage Lifecycle Policies worksheet reads the rule list; ConvertFrom-ScoutInventory reduces it
         # to counts for collect.json.
         'StorageLifecyclePolicies',
+        # #107 -- the four storage child lists are one independent GET per storage account too. Run one
+        # at a time, a few accounts whose list hangs held the whole sweep for a full HTTP timeout each,
+        # once per dataset; in the batch they cost one timeout slot among eight. Like the two above,
+        # they keep the WHOLE child (container publicAccess, share quota...), not an allow-list.
+        'StorageBlobContainers',
+        'StorageFileShares',
+        'StorageQueues',
+        'StorageTables',
+        # The same reasoning for the per-workspace and per-component lists: one independent GET each,
+        # and a large estate has hundreds of workspaces (211 in one live run, about 20 minutes one at a
+        # time). They keep the whole child too.
+        'AVDApplications',
+        'AppInsightsProactiveDetection',
+        'LAWorkspaceLinkedServices',
+        'LAWorkspaceSavedSearches',
+        'LAWorkspaceTables',
+        'SentinelDataConnectors',
         'StorageBlobServiceProperties',
         'StorageFileServiceProperties',
         'SqlServerAuditing',
@@ -1649,6 +1726,14 @@ function Get-ScoutArmChildResource {
         'AvsIscsiPaths',
         'AvsMaintenances'
     ) + @($DepthSpec.Keys | Where-Object { -not $DepthSpec[$_].ContainsKey('Via') })
+    # Parallel datasets whose rows keep the WHOLE child rather than an allow-list: they were read whole
+    # before they joined the batch, and their worksheets and rules read properties no allow-list names.
+    $WholeChildDatasets = @(
+        'ResourceDiagnosticSettings', 'StorageLifecyclePolicies',
+        'StorageBlobContainers', 'StorageFileShares', 'StorageQueues', 'StorageTables',
+        'AVDApplications', 'AppInsightsProactiveDetection', 'LAWorkspaceLinkedServices',
+        'LAWorkspaceSavedSearches', 'LAWorkspaceTables', 'SentinelDataConnectors'
+    )
     # (AB#9300, 3.18.20) Every first-level depth dataset is one GET per parent and joins the parallel batch
     # with the AVS lists; the second-level ones (AfdOrigins, AfdRoutes) wait for their first-level answer.
 
@@ -1824,6 +1909,54 @@ function Get-ScoutArmChildResource {
                     @{ Parent = $Parent; Suffix = '/managementPolicies/default?api-version=2023-05-01'; NotFoundIsEmpty = $true }
                 }
             }
+            # The four storage child lists (#107). NotFoundIsEmpty stays off, as it was when they ran
+            # one at a time: a list endpoint answers an empty `value`, so a 404 here is a real failure.
+            'StorageBlobContainers' {
+                foreach ($Parent in $StorageAccountParents) {
+                    if (-not (Test-StorageServiceSupported -Parent $Parent -Service Blob)) { continue }
+                    @{ Parent = $Parent; Suffix = '/blobServices/default/containers?api-version=2023-05-01'; NotFoundIsEmpty = $false }
+                }
+            }
+            'StorageFileShares' {
+                foreach ($Parent in $StorageAccountParents) {
+                    if (-not (Test-StorageServiceSupported -Parent $Parent -Service File)) { continue }
+                    @{ Parent = $Parent; Suffix = '/fileServices/default/shares?api-version=2023-05-01'; NotFoundIsEmpty = $false }
+                }
+            }
+            'StorageQueues' {
+                foreach ($Parent in $StorageAccountParents) {
+                    if (-not (Test-StorageServiceSupported -Parent $Parent -Service Queue)) { continue }
+                    @{ Parent = $Parent; Suffix = '/queueServices/default/queues?api-version=2023-05-01'; NotFoundIsEmpty = $false }
+                }
+            }
+            'StorageTables' {
+                foreach ($Parent in $StorageAccountParents) {
+                    if (-not (Test-StorageServiceSupported -Parent $Parent -Service Table)) { continue }
+                    @{ Parent = $Parent; Suffix = '/tableServices/default/tables?api-version=2023-05-01'; NotFoundIsEmpty = $false }
+                }
+            }
+            # Per-workspace / per-component lists (moved from one-at-a-time loops). Same requests and
+            # api-versions as before; NotFoundIsEmpty stays off as it was.
+            'AVDApplications' {
+                foreach ($Parent in $AvdParents) { @{ Parent = $Parent; Suffix = '/applications?api-version=2022-09-09'; NotFoundIsEmpty = $false } }
+            }
+            'AppInsightsProactiveDetection' {
+                foreach ($Parent in $AppInsightsParents) { @{ Parent = $Parent; Suffix = '/ProactiveDetectionConfigs?api-version=2018-05-01-preview'; NotFoundIsEmpty = $false } }
+            }
+            'LAWorkspaceLinkedServices' {
+                foreach ($Parent in $LogAnalyticsParents) { @{ Parent = $Parent; Suffix = '/linkedServices?api-version=2020-08-01'; NotFoundIsEmpty = $false } }
+            }
+            'LAWorkspaceSavedSearches' {
+                foreach ($Parent in $LogAnalyticsParents) { @{ Parent = $Parent; Suffix = '/savedSearches?api-version=2020-08-01'; NotFoundIsEmpty = $false } }
+            }
+            'LAWorkspaceTables' {
+                foreach ($Parent in $LogAnalyticsParents) { @{ Parent = $Parent; Suffix = '/tables?api-version=2022-10-01'; NotFoundIsEmpty = $false } }
+            }
+            'SentinelDataConnectors' {
+                # A workspace not onboarded to Sentinel answers 400; Complete-ArmChildFetch turns that
+                # into NotApplicable exactly as it did when this ran one workspace at a time.
+                foreach ($Parent in $LogAnalyticsParents) { @{ Parent = $Parent; Suffix = '/providers/Microsoft.SecurityInsights/dataConnectors?api-version=2023-11-01'; NotFoundIsEmpty = $false } }
+            }
             'StorageBlobServiceProperties' {
                 foreach ($Parent in $StorageAccountParents) {
                     if (-not (Test-StorageServiceSupported -Parent $Parent -Service Blob)) { continue }
@@ -1969,10 +2102,17 @@ function Get-ScoutArmChildResource {
         )
         $ErrorActionPreference = 'SilentlyContinue'
         $FetchChildText = $FetchChildBlock.ToString()
+        # Results stream back as each request finishes, so the run's progress line can count them.
+        $CanReport = $null -ne (Get-Command Update-ScoutRunProgressCount -ErrorAction SilentlyContinue)
+        $FetchedCount = 0
         $Fetched = @($Requests | ForEach-Object -ThrottleLimit $ThrottleLimit -Parallel {
                 & ([scriptblock]::Create($using:FetchChildText)) -Path $_.Path -DatasetName $_.Dataset -Mode 'Direct' `
                     -ManagementHost $using:ManagementHost -Authorization $using:Authorization -Index $_.Index
-            } -ErrorVariable ParallelErrors)
+            } -ErrorVariable ParallelErrors | ForEach-Object {
+                $FetchedCount++
+                if ($CanReport) { Update-ScoutRunProgressCount -Done $FetchedCount -Total $Requests.Count -Unit 'per-resource reads' }
+                $_
+            })
         foreach ($ParallelError in @($ParallelErrors)) {
             Write-Verbose "Get-ScoutArmChildResource: a parallel request did not return a result and will be fetched sequentially: $($ParallelError.Exception.GetType().Name)"
         }
@@ -2049,7 +2189,11 @@ function Get-ScoutArmChildResource {
         }
     }
 
+    $CanReportDataset = $null -ne (Get-Command Write-ScoutRunProgress -ErrorAction SilentlyContinue)
+    $DatasetPosition = 0
     foreach ($DatasetName in $Selected) {
+        $DatasetPosition++
+        if ($CanReportDataset) { Write-ScoutRunProgress -Detail ('{0} ({1} of {2} datasets)' -f $DatasetName, $DatasetPosition, @($Selected).Count) }
         switch ($DatasetName) {
             'MLComputes' {
                 foreach ($Parent in $MachineLearningParents) {
@@ -2166,72 +2310,10 @@ function Get-ScoutArmChildResource {
                 }
                 Write-Verbose 'Get-ScoutArmChildResource: SearchIndexes not assessed because Azure AI Search exposes indexes only through its data plane.'
             }
-            'AVDApplications' {
-                foreach ($Parent in $AvdParents) {
-                    $Base = [string](Get-ArmParentValue -InputObject $Parent -Name @('id', 'ID'))
-                    $Content = Get-ArmChildContent -Path "$Base/applications?api-version=2022-09-09" -DatasetName $DatasetName -ParentName (
-                        Get-ArmParentValue -InputObject $Parent -Name @('name', 'NAME')
-                    )
-                    foreach ($Child in @(Get-ArmChildItemSet -Content $Content)) {
-                        ConvertTo-ArmChildRow -Child $Child -Parent $Parent -DatasetName $DatasetName
-                    }
-                }
-            }
-            'AppInsightsProactiveDetection' {
-                foreach ($Parent in $AppInsightsParents) {
-                    $Base = [string](Get-ArmParentValue -InputObject $Parent -Name @('id', 'ID'))
-                    $Content = Get-ArmChildContent -Path "$Base/ProactiveDetectionConfigs?api-version=2018-05-01-preview" -DatasetName $DatasetName -ParentName (
-                        Get-ArmParentValue -InputObject $Parent -Name @('name', 'NAME')
-                    )
-                    foreach ($Child in @(Get-ArmChildItemSet -Content $Content)) {
-                        ConvertTo-ArmChildRow -Child $Child -Parent $Parent -DatasetName $DatasetName
-                    }
-                }
-            }
-            'LAWorkspaceLinkedServices' {
-                foreach ($Parent in $LogAnalyticsParents) {
-                    $Base = [string](Get-ArmParentValue -InputObject $Parent -Name @('id', 'ID'))
-                    $Content = Get-ArmChildContent -Path "$Base/linkedServices?api-version=2020-08-01" -DatasetName $DatasetName -ParentName (
-                        Get-ArmParentValue -InputObject $Parent -Name @('name', 'NAME')
-                    )
-                    foreach ($Child in @(Get-ArmChildItemSet -Content $Content)) {
-                        ConvertTo-ArmChildRow -Child $Child -Parent $Parent -DatasetName $DatasetName
-                    }
-                }
-            }
-            'LAWorkspaceSavedSearches' {
-                foreach ($Parent in $LogAnalyticsParents) {
-                    $Base = [string](Get-ArmParentValue -InputObject $Parent -Name @('id', 'ID'))
-                    $Content = Get-ArmChildContent -Path "$Base/savedSearches?api-version=2020-08-01" -DatasetName $DatasetName -ParentName (
-                        Get-ArmParentValue -InputObject $Parent -Name @('name', 'NAME')
-                    )
-                    foreach ($Child in @(Get-ArmChildItemSet -Content $Content)) {
-                        ConvertTo-ArmChildRow -Child $Child -Parent $Parent -DatasetName $DatasetName
-                    }
-                }
-            }
-            'LAWorkspaceTables' {
-                foreach ($Parent in $LogAnalyticsParents) {
-                    $Base = [string](Get-ArmParentValue -InputObject $Parent -Name @('id', 'ID'))
-                    $Content = Get-ArmChildContent -Path "$Base/tables?api-version=2022-10-01" -DatasetName $DatasetName -ParentName (
-                        Get-ArmParentValue -InputObject $Parent -Name @('name', 'NAME')
-                    )
-                    foreach ($Child in @(Get-ArmChildItemSet -Content $Content)) {
-                        ConvertTo-ArmChildRow -Child $Child -Parent $Parent -DatasetName $DatasetName
-                    }
-                }
-            }
-            'SentinelDataConnectors' {
-                foreach ($Parent in $LogAnalyticsParents) {
-                    $Base = [string](Get-ArmParentValue -InputObject $Parent -Name @('id', 'ID'))
-                    $Content = Get-ArmChildContent -Path "$Base/providers/Microsoft.SecurityInsights/dataConnectors?api-version=2023-11-01" -DatasetName $DatasetName -ParentName (
-                        Get-ArmParentValue -InputObject $Parent -Name @('name', 'NAME')
-                    )
-                    foreach ($Child in @(Get-ArmChildItemSet -Content $Content)) {
-                        ConvertTo-ArmChildRow -Child $Child -Parent $Parent -DatasetName $DatasetName
-                    }
-                }
-            }
+            # AVDApplications, AppInsightsProactiveDetection, LAWorkspaceLinkedServices,
+            # LAWorkspaceSavedSearches, LAWorkspaceTables and SentinelDataConnectors are one GET per
+            # parent and are read by the shared per-parent apply step below; see Get-ArmWorkItem.
+
             'SentinelIngestion' {
                 $logToken = $null
                 $tokenStartedAt = Get-Date
@@ -2282,7 +2364,67 @@ function Get-ScoutArmChildResource {
                     }
                 }
                 if ($logToken) {
+                    # The ingestion query is a 30-day `union *` per workspace: seconds on a quiet one,
+                    # minutes on a busy one (7 and 11 minutes for two workspaces in one live run, which
+                    # held all 211 workspaces behind them). The queries are therefore sent up to
+                    # $ThrottleLimit at a time first, and APPLIED below in workspace order on this
+                    # thread, so rows, operations and health are the same as a one-at-a-time run. A
+                    # workspace the batch did not answer is queried inline as before. A unit-test mock of
+                    # Invoke-RestMethod is invisible to a runspace, so the batch runs only against the
+                    # real cmdlet.
+                    $IngestionQuery = 'union withsource=__AzureScoutIngestionSourceTable * | summarize LastRecord=max(TimeGenerated), Count=count() by TableName=__AzureScoutIngestionSourceTable | order by Count desc | take 40'
+                    $IngestionTimeoutSec = 300
+                    $IngestionPrefetch = @{}
+                    $IngestionRestCommand = Get-Command Invoke-RestMethod -ErrorAction SilentlyContinue
+                    $IngestionAzCommand = Get-Command Invoke-AzRestMethod -ErrorAction SilentlyContinue
+                    $IngestionCanBatch = $Execution -ne 'InProcess' -and $ThrottleLimit -gt 1 -and
+                        $null -ne $IngestionRestCommand -and $IngestionRestCommand.CommandType -eq 'Cmdlet' -and
+                        ($Execution -eq 'Parallel' -or ($null -ne $IngestionAzCommand -and $IngestionAzCommand.CommandType -eq 'Cmdlet'))
+                    if ($IngestionCanBatch) {
+                        $IngestionRequests = @(for ($WorkspaceIndex = 0; $WorkspaceIndex -lt $LogAnalyticsParents.Count; $WorkspaceIndex++) {
+                                $WorkspaceProperties = Get-ArmParentValue -InputObject $LogAnalyticsParents[$WorkspaceIndex] -Name @('properties', 'PROPERTIES')
+                                $WorkspaceCustomerId = if ($null -ne $WorkspaceProperties) { [string](Get-ArmParentValue -InputObject $WorkspaceProperties -Name @('customerId', 'CUSTOMERID')) } else { '' }
+                                if (-not [string]::IsNullOrWhiteSpace($WorkspaceCustomerId)) {
+                                    [pscustomobject]@{ Index = $WorkspaceIndex; Uri = "https://api.loganalytics.io/v1/workspaces/$WorkspaceCustomerId/query" }
+                                }
+                            })
+                        if ($IngestionRequests.Count -ge 2) {
+                            $IngestionBody = @{ query = $IngestionQuery; timespan = 'P30D' } | ConvertTo-Json -Compress
+                            $IngestionDone = 0
+                            $IngestionCanReport = Get-Command Update-ScoutRunProgressCount -ErrorAction SilentlyContinue
+                            try {
+                                $IngestionResults = @($IngestionRequests | ForEach-Object -ThrottleLimit $ThrottleLimit -Parallel {
+                                        $request = $_
+                                        $started = Get-Date
+                                        try {
+                                            $answer = Invoke-RestMethod -Uri $request.Uri -Method POST -Authentication Bearer -Token $using:logToken `
+                                                -ContentType 'application/json' -Body $using:IngestionBody -TimeoutSec $using:IngestionTimeoutSec -ErrorAction Stop
+                                            [pscustomobject]@{ Index = $request.Index; Response = $answer; Error = $null; StartedAt = $started }
+                                        }
+                                        catch {
+                                            $detail = if ($_.ErrorDetails -and $_.ErrorDetails.Message) { " $($_.ErrorDetails.Message)" } else { '' }
+                                            $statusCode = 0; try { $statusCode = [int]$_.Exception.Response.StatusCode } catch { $statusCode = 0 }
+                                            [pscustomobject]@{ Index = $request.Index; Response = $null; Error = ([string]$_.Exception.Message + $detail); StatusCode = $statusCode; StartedAt = $started }
+                                        }
+                                    } | ForEach-Object {
+                                        $IngestionDone++
+                                        if ($null -ne $IngestionCanReport) { Update-ScoutRunProgressCount -Done $IngestionDone -Total $IngestionRequests.Count -Unit 'workspaces' -What 'Sentinel ingestion queries' }
+                                        $_
+                                    })
+                                foreach ($IngestionResult in $IngestionResults) {
+                                    if ($null -ne $IngestionResult -and $IngestionResult.PSObject.Properties['Index']) { $IngestionPrefetch[[int]$IngestionResult.Index] = $IngestionResult }
+                                }
+                            }
+                            catch {
+                                Write-Verbose "Get-ScoutArmChildResource: the Sentinel ingestion batch failed ($($_.Exception.GetType().Name)); querying workspaces one at a time."
+                            }
+                            Write-Verbose ("Get-ScoutArmChildResource: queried ingestion for {0} of {1} workspace(s) {2}-wide." -f $IngestionPrefetch.Count, $IngestionRequests.Count, $ThrottleLimit)
+                        }
+                    }
+
+                    $WorkspacePosition = -1
                     foreach ($Parent in $LogAnalyticsParents) {
+                        $WorkspacePosition++
                         $ParentName = [string](Get-ArmParentValue -InputObject $Parent -Name @('name', 'NAME'))
                         $properties = Get-ArmParentValue -InputObject $Parent -Name @('properties', 'PROPERTIES')
                         $workspaceId = [string](Get-ArmParentValue -InputObject $properties -Name @('customerId', 'CUSTOMERID'))
@@ -2317,9 +2459,24 @@ function Get-ScoutArmChildResource {
                         $uri = "https://api.loganalytics.io/v1/workspaces/$workspaceId/query"
                         $startedAt = Get-Date
                         try {
-                            $query = 'union withsource=__AzureScoutIngestionSourceTable * | summarize LastRecord=max(TimeGenerated), Count=count() by TableName=__AzureScoutIngestionSourceTable | order by Count desc | take 40'
-                            $response = Invoke-ScoutDiagnosticOperation -Operation {
-                                Invoke-RestMethod -Uri $uri -Method POST -Authentication Bearer -Token $logToken -ContentType 'application/json' -Body (@{ query = $query; timespan = 'P30D' } | ConvertTo-Json -Compress) -ErrorAction Stop
+                            $query = $IngestionQuery
+                            if ($IngestionPrefetch.ContainsKey($WorkspacePosition)) {
+                                $Answered = $IngestionPrefetch[$WorkspacePosition]
+                                $startedAt = $Answered.StartedAt
+                                if ($null -ne $Answered.Error) {
+                                    # Carry the HTTP status over from the runspace so the catch below
+                                    # classifies a 403 exactly as it would an inline failure.
+                                    $batchFailure = [System.InvalidOperationException]::new([string]$Answered.Error)
+                                    if ($Answered.PSObject.Properties['StatusCode'] -and [int]$Answered.StatusCode -gt 0) { $batchFailure.Data['StatusCode'] = [int]$Answered.StatusCode }
+                                    throw $batchFailure
+                                }
+                                $response = $Answered.Response
+                            }
+                            else {
+                                # WARN: the catch below logs the classified failure (ERROR unless it is a 403).
+                                $response = Invoke-ScoutDiagnosticOperation -FailureLevel WARN -Operation {
+                                    Invoke-RestMethod -Uri $uri -Method POST -Authentication Bearer -Token $logToken -ContentType 'application/json' -Body (@{ query = $query; timespan = 'P30D' } | ConvertTo-Json -Compress) -TimeoutSec $IngestionTimeoutSec -ErrorAction Stop
+                                }
                             }
                             $table = @($response.tables | Select-Object -First 1)
                             $columns = if ($table.Count -gt 0) { @($table[0].columns.name) } else { @() }
@@ -2373,13 +2530,21 @@ function Get-ScoutArmChildResource {
                         }
                         catch {
                             $failure = Get-ScoutHttpFailure -ErrorRecord $_
-                            Write-AZSCLog -Level ERROR -Message "Sentinel ingestion query for '$ParentName': $($failure.Summary)"
+                            # 403 is a missing permission on that workspace's logs, not a fault: the run
+                            # cannot assess it and says what to grant. It used to be logged as ERROR and
+                            # recorded Unavailable (seen live on two workspaces, #110).
+                            $isDenied = $failure.StatusCode -eq 403
+                            $failureLevel = if ($isDenied) { 'WARN' } else { 'ERROR' }
+                            Write-AZSCLog -Level $failureLevel -Message "Sentinel ingestion query for '$ParentName': $($failure.Summary)"
                             if ($null -ne $CollectionHealth) {
                                 [void]$CollectionHealth.Add([pscustomobject]@{
                                         Dataset = $DatasetName
                                         Operation = 'Query ingestion freshness'
-                                        Status = 'Unavailable'
-                                        Reason = "Workspace '$ParentName': $($_.Exception.Message)"
+                                        Status = if ($isDenied) { 'NotAssessed' } else { 'Unavailable' }
+                                        Reason = if ($isDenied) {
+                                            "Not assessed: workspace '$ParentName' did not allow this identity to query its logs (HTTP 403). Grant Log Analytics Reader on the workspace to collect ingestion freshness."
+                                        }
+                                        else { "Workspace '$ParentName': $($_.Exception.Message)" }
                                         ResourceTypes = @("AZSC/ARMChild/$DatasetName")
                                     })
                             }
@@ -2391,7 +2556,7 @@ function Get-ScoutArmChildResource {
                                         Operation = 'POST query'
                                         Uri = $uri
                                         ApiVersion = 'v1'
-                                        Status = 'Failed'
+                                        Status = if ($isDenied) { 'NotAssessed' } else { 'Failed' }
                                         Count = 0
                                         Reason = $_.Exception.Message
                                         StartedAt = $startedAt.ToString('o')
@@ -2403,79 +2568,20 @@ function Get-ScoutArmChildResource {
                 }
             }
 
-            # --- Storage children (AB#6834) --------------------------------------------------------
+            # --- Storage children (AB#6834, AB#7087, AB#7090) ----------------------------------------
             #
-            # Also control plane. `blobServices/default/containers` returns each container's
-            # `publicAccess` level -- the property that answers "is anything in this account
-            # anonymously reachable", which a storage-account list cannot. Listing containers is
-            # `Microsoft.Storage/storageAccounts/blobServices/containers/read`, held by Reader.
-            # Nothing here reads a blob, a file, or an account key.
-            'StorageBlobContainers' {
-                foreach ($Parent in $StorageAccountParents) {
-                    if (-not (Test-StorageServiceSupported -Parent $Parent -Service Blob)) { continue }
-                    $Base = [string](Get-ArmParentValue -InputObject $Parent -Name @('id', 'ID'))
-                    $Content = Get-ArmChildContent -Path "$Base/blobServices/default/containers?api-version=2023-05-01" -DatasetName $DatasetName -ParentName (
-                        Get-ArmParentValue -InputObject $Parent -Name @('name', 'NAME')
-                    )
-                    foreach ($Child in @(Get-ArmChildItemSet -Content $Content)) {
-                        ConvertTo-ArmChildRow -Child $Child -Parent $Parent -DatasetName $DatasetName
-                    }
-                }
-            }
-            'StorageFileShares' {
-                foreach ($Parent in $StorageAccountParents) {
-                    if (-not (Test-StorageServiceSupported -Parent $Parent -Service File)) { continue }
-                    $Base = [string](Get-ArmParentValue -InputObject $Parent -Name @('id', 'ID'))
-                    $Content = Get-ArmChildContent -Path "$Base/fileServices/default/shares?api-version=2023-05-01" -DatasetName $DatasetName -ParentName (
-                        Get-ArmParentValue -InputObject $Parent -Name @('name', 'NAME')
-                    )
-                    foreach ($Child in @(Get-ArmChildItemSet -Content $Content)) {
-                        ConvertTo-ArmChildRow -Child $Child -Parent $Parent -DatasetName $DatasetName
-                    }
-                }
-            }
-            # StorageLifecyclePolicies is one of the per-parent datasets read by the shared apply step
-            # below (a singleton, not a list: an account with no policy returns 404, ordinary empty data
-            # that must not become a warning or a transcript error).
-
-            # --- Storage queues (AB#7087, Story AB#7059, Feature AB#7069, Epic AB#7099) -------------
+            # StorageBlobContainers, StorageFileShares, StorageQueues and StorageTables are one GET per
+            # storage account and are read by the shared per-parent apply step below (#107); their
+            # requests are built in Get-ArmWorkItem. All four are control plane and need only Reader:
+            # `blobServices/default/containers` returns each container's `publicAccess` level (the
+            # property that answers "is anything in this account anonymously reachable");
+            # `fileServices/default/shares`, `queueServices/default/queues` and
+            # `tableServices/default/tables` return names and metadata only. Nothing reads a blob, a
+            # file, a queue message, a table entity or an account key. None of the four has a Resource
+            # Graph table of its own.
             #
-            # Same reasoning as StorageBlobContainers/StorageFileShares directly above: Queue
-            # Storage has no Resource Graph table of its own -- `queueServices/default/queues` is
-            # a control-plane list under the storage account, `Microsoft.Storage/storageAccounts/
-            # queueServices/queues/read`, held by Reader. Returns metadata only (name + the
-            # `metadata` key/value bag a caller attached); no queue message is ever read.
-            'StorageQueues' {
-                foreach ($Parent in $StorageAccountParents) {
-                    if (-not (Test-StorageServiceSupported -Parent $Parent -Service Queue)) { continue }
-                    $Base = [string](Get-ArmParentValue -InputObject $Parent -Name @('id', 'ID'))
-                    $Content = Get-ArmChildContent -Path "$Base/queueServices/default/queues?api-version=2023-05-01" -DatasetName $DatasetName -ParentName (
-                        Get-ArmParentValue -InputObject $Parent -Name @('name', 'NAME')
-                    )
-                    foreach ($Child in @(Get-ArmChildItemSet -Content $Content)) {
-                        ConvertTo-ArmChildRow -Child $Child -Parent $Parent -DatasetName $DatasetName
-                    }
-                }
-            }
-
-            # --- Table Storage (AB#7090, Story AB#7071/AB#7059, Feature AB#7069, Epic AB#7099) ------
-            #
-            # Same reasoning as StorageQueues directly above: Table Storage has no Resource Graph
-            # table of its own -- `tableServices/default/tables` is a control-plane list under the
-            # storage account, `Microsoft.Storage/storageAccounts/tableServices/tables/read`, held
-            # by Reader. Returns table name and metadata only; no table entity/row is ever read.
-            'StorageTables' {
-                foreach ($Parent in $StorageAccountParents) {
-                    if (-not (Test-StorageServiceSupported -Parent $Parent -Service Table)) { continue }
-                    $Base = [string](Get-ArmParentValue -InputObject $Parent -Name @('id', 'ID'))
-                    $Content = Get-ArmChildContent -Path "$Base/tableServices/default/tables?api-version=2023-05-01" -DatasetName $DatasetName -ParentName (
-                        Get-ArmParentValue -InputObject $Parent -Name @('name', 'NAME')
-                    )
-                    foreach ($Child in @(Get-ArmChildItemSet -Content $Content)) {
-                        ConvertTo-ArmChildRow -Child $Child -Parent $Parent -DatasetName $DatasetName
-                    }
-                }
-            }
+            # StorageLifecyclePolicies is read by the same apply step (a singleton, not a list: an
+            # account with no policy returns 404, ordinary empty data that must not become a warning).
 
             # --- Backup vault instances (AB#6833) --------------------------------------------------
             #
@@ -2600,7 +2706,7 @@ function Get-ScoutArmChildResource {
                         # ResourceDiagnosticSettings keeps the whole setting (the worksheet shows its
                         # destinations) and so does StorageLifecyclePolicies (its worksheet lists the rules);
                         # every other dataset keeps only its allow-listed scalars.
-                        $RowChild = if ($DatasetName -in @('ResourceDiagnosticSettings', 'StorageLifecyclePolicies')) { $Child } else {
+                        $RowChild = if ($DatasetName -in $WholeChildDatasets) { $Child } else {
                             ConvertTo-ArmSafeChild -Child $Child -DatasetName $DatasetName -Extra $Item.Extra
                         }
                         ConvertTo-ArmChildRow -Child $RowChild -Parent $Item.Parent -DatasetName $DatasetName

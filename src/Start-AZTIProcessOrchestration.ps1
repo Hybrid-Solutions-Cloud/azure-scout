@@ -54,7 +54,7 @@ function Start-AZSCProcessOrchestration {
     Set-StrictMode -Off
 
 
-        Write-Progress -activity 'Azure Inventory' -Status "21% Complete." -PercentComplete 21 -CurrentOperation "Starting to process extracted data.."
+        if (Get-Command Write-ScoutRunProgress -ErrorAction SilentlyContinue) { Write-ScoutRunProgress -Percent 80 -Stage "Starting to process extracted data" } else { Write-Progress -activity 'Azure Inventory' -Status "80% Complete." -PercentComplete 80 -CurrentOperation "Starting to process extracted data.." }
 
         <######################################################### IMPORT UNSUPPORTED VERSION LIST ######################################################################>
 
@@ -105,6 +105,6 @@ function Start-AZSCProcessOrchestration {
                 Write-Debug ((get-date -Format 'yyyy-MM-dd_HH_mm_ss')+' - '+'Finished processing resources.')
             }
 
-        Write-Progress -activity 'Azure Inventory' -Status "60% Complete." -PercentComplete 60 -CurrentOperation "Completed Data Processing Phase.."
+        if (Get-Command Write-ScoutRunProgress -ErrorAction SilentlyContinue) { Write-ScoutRunProgress -Percent 86 -Stage "Completed Data Processing Phase" } else { Write-Progress -activity 'Azure Inventory' -Status "86% Complete." -PercentComplete 86 -CurrentOperation "Completed Data Processing Phase.." }
 
 }

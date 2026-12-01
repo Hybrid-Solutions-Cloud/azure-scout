@@ -21,8 +21,8 @@ Describe 'Sentinel ingestion evidence' {
         }
         function global:Get-AzAccessToken { param($ResourceUrl,[switch]$AsSecureString,$ErrorAction) $null=$ResourceUrl,$AsSecureString,$ErrorAction; [pscustomobject]@{Token=[securestring]::new()} }
         function global:Invoke-RestMethod {
-            param($Uri,$Method,$Authentication,$Token,$ContentType,$Body,$ErrorAction)
-            $null=$Uri,$Method,$Authentication,$Token,$ContentType,$Body,$ErrorAction
+            param($Uri,$Method,$Authentication,$Token,$ContentType,$Body,$TimeoutSec,$ErrorAction)
+            $null=$Uri,$Method,$Authentication,$Token,$ContentType,$Body,$TimeoutSec,$ErrorAction
             '{"tables":[{"columns":[{"name":"TableName"},{"name":"LastRecord"},{"name":"Count"}],"rows":[["SigninLogs","2026-08-15T00:00:00Z",42]]}]}' | ConvertFrom-Json
         }
     }
@@ -58,6 +58,26 @@ Describe 'Sentinel ingestion evidence' {
         $operations[0].Status | Should -Be 'Unavailable'
         $operations[0].Reason | Should -Match '403'
         $health[0].Status | Should -Be 'Unavailable'
+    }
+
+    It 'records a 403 on the workspace query as not assessed with the permission to grant, as a warning not an error (#110)' {
+        function global:Invoke-RestMethod {
+            param($Uri,$Method,$Authentication,$Token,$ContentType,$Body,$TimeoutSec,$ErrorAction)
+            $null=$Uri,$Method,$Authentication,$Token,$ContentType,$Body,$TimeoutSec,$ErrorAction
+            $ex = [System.InvalidOperationException]::new('Response status code does not indicate success: 403 (Forbidden).')
+            $ex.Data['StatusCode'] = 403
+            throw $ex
+        }
+        $script:IngestionLog = [System.Collections.Generic.List[string]]::new()
+        function Write-AZSCLog { param($Level, $Message) $script:IngestionLog.Add("$Level $Message") }
+        $operations=[System.Collections.Generic.List[object]]::new();$health=[System.Collections.Generic.List[object]]::new()
+        $rows=@(Get-ScoutArmChildResource -Resources @($script:parent) -Dataset SentinelIngestion -SourceOperations $operations -CollectionHealth $health)
+        $rows.Count | Should -Be 0
+        $health[0].Status | Should -Be 'NotAssessed'
+        $health[0].Reason | Should -Match 'Log Analytics Reader'
+        @($operations | Where-Object Operation -eq 'POST query')[0].Status | Should -Be 'NotAssessed'
+        @($script:IngestionLog | Where-Object { $_ -like 'ERROR *' }).Count | Should -Be 0
+        @($script:IngestionLog | Where-Object { $_ -like 'WARN Sentinel ingestion query*' }).Count | Should -Be 1
     }
 
     It 'records a workspace without a query id as unavailable' {

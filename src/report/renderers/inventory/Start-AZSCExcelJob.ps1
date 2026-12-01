@@ -38,7 +38,7 @@ function Start-AZSCExcelJob {
     $SectionIndex = @(Get-ScoutReportSectionIndex -DefinitionRoot $DefinitionRoot)
     $SectionsCount = $SectionIndex.Count
 
-    Write-Progress -Activity 'Azure Inventory' -Status '68% Complete.' -PercentComplete 68 -CurrentOperation 'Starting the Report Loop..'
+    if (Get-Command Write-ScoutRunProgress -ErrorAction SilentlyContinue) { Write-ScoutRunProgress -Percent 90 -Stage 'Starting the Report Loop' } else { Write-Progress -Activity 'Azure Inventory' -Status '90% Complete.' -PercentComplete 90 -CurrentOperation 'Starting the Report Loop..' }
     Write-Output 'Starting to Build Excel Report.'
     Write-Host 'Supported Resource Types: ' -NoNewline -ForegroundColor Green
     Write-Host $SectionsCount -ForegroundColor Cyan

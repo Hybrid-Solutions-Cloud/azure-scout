@@ -1,5 +1,19 @@
 # Handoff
 
+## Session 2026-11-30 — large-tenant scan speed and data loss (PR #109, unreleased)
+
+Monitored a live 3.18.21 ArmOnly run (90 subscriptions, 211 workspaces, ~550 storage accounts): extraction sat at 4%
+for 90+ min. Fixes on branch fix/storage-child-parallel, PR #109 (issues #107, #108, #110): storage, Log Analytics,
+Sentinel connector, App Insights and AVD child lists moved into the 8-wide per-parent batch; Sentinel ingestion query
+8-wide with a 300 s timeout; client timeouts not retried in the fetch loop (Az already retries ~3 x 100 s); Premium-SKU
+GPv2 storage asked about blobs only; FeatureNotSupportedForAccount / AVS iSCSI-off / parent-deleted 404 are
+NotApplicable; ARG ResponsePayloadTooLarge read from the error body, then halve page / split batch (the old check read
+only "BadRequest"); Defender/policy/sub-diag sweep falls back to ARM REST when Az.Security, Az.PolicyInsights or
+Az.Monitor are missing (optional, not in RequiredModules). Merged main (#111 completeness flags) into the branch.
+Pester 5.9.1 is saved to %LOCALAPPDATA%\PSModules (Documents\PowerShell\Modules is write-blocked on this VM); import
+it by path. Not live-verified: policyStates POST without a body, secureScoreControls $expand=definition, parallel
+ingestion query. Next: CI green, live rerun on the same tenant, compare elapsed times.
+
 ## Session 2026-11-30 — completeness flags committed (#104); local cleanup
 
 The uncommitted completeness-flags work (#104) on `fix/completeness-flags` was committed and pushed as-is: every

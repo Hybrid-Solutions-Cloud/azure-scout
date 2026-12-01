@@ -316,6 +316,33 @@ Describe 'ARM child sweep: Complete says every parent answered, Measured only th
         $shaped['sqlFirewallRulesReason'] | Should -Match '1 could not be read'
     }
 
+    It 'leaves a parent deleted after discovery out of the counts entirely (#110)' {
+        $ops = @(
+            (New-SweepOperation -Dataset 'SqlDatabaseTde' -Parent '/subscriptions/s/dbs/a' -Status 'Success')
+            (New-SweepOperation -Dataset 'SqlDatabaseTde' -Parent '/subscriptions/s/dbs/gone' -Status 'ParentDeleted')
+        )
+        $shaped = ConvertFrom-ScoutInventory -Resources @() -ResourceContainers @() -SourceOperations $ops
+        $shaped['sqlTdeComplete'] | Should -BeTrue -Because 'a resource that no longer exists is not an unread one'
+        $record = @($shaped['sweepCompleteness'] | Where-Object Dataset -eq 'SqlDatabaseTde')[0]
+        ($record.Asked, $record.Answered, $record.Failed) | Should -Be @(1, 1, 0)
+    }
+
+    It 'diagnostic coverage neither counts nor misses a resource deleted after discovery (#110)' {
+        $vault = { param($name) "/subscriptions/s/resourceGroups/rg/providers/microsoft.keyvault/vaults/$name" }
+        $rows = @(
+            [pscustomobject]@{ id = (& $vault 'kv1'); name = 'kv1'; type = 'microsoft.keyvault/vaults'; subscriptionId = 's'; resourceGroup = 'rg' }
+            [pscustomobject]@{ id = (& $vault 'kv-gone'); name = 'kv-gone'; type = 'microsoft.keyvault/vaults'; subscriptionId = 's'; resourceGroup = 'rg' }
+        )
+        $uri = { param($id) "https://management.azure.com$id/providers/Microsoft.Insights/diagnosticSettings?api-version=2021-05-01-preview" }
+        $ops = @(
+            [pscustomobject]@{ Dataset = 'ResourceDiagnosticSettings'; Status = 'Success'; Count = 1; Uri = (& $uri (& $vault 'kv1')); ParentId = '' }
+            [pscustomobject]@{ Dataset = 'ResourceDiagnosticSettings'; Status = 'ParentDeleted'; Count = 0; Uri = (& $uri (& $vault 'kv-gone')); ParentId = '' }
+        )
+        $shaped = ConvertFrom-ScoutInventory -Resources $rows -ResourceContainers @() -SourceOperations $ops
+        $shaped['diagnosticCoverageComplete'] | Should -BeTrue
+        @($shaped['diagnosticCoverage'] | Where-Object type -eq 'microsoft.keyvault/vaults')[0].total | Should -Be 1
+    }
+
     It 'treats a parent with several pages as failed when one page failed' {
         $ops = @(
             (New-SweepOperation -Dataset 'StorageBlobServiceProperties' -Parent '/subscriptions/s/sa/a' -Status 'Success')

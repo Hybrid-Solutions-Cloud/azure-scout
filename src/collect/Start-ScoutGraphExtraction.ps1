@@ -44,7 +44,8 @@ Function Start-AZSCGraphExtraction {
     <###################################################### Subscriptions ######################################################################>
 
     if (Get-Command Write-ScoutProgress -ErrorAction SilentlyContinue) {
-        Write-ScoutProgress -Activity 'Azure Inventory' -Status '2% Complete.' -PercentComplete 2 -CurrentOperation 'Discovering subscriptions'
+        if (Get-Command Reset-ScoutRunProgress -ErrorAction SilentlyContinue) { Reset-ScoutRunProgress }
+        Write-ScoutRunProgress -Percent 2 -Stage 'Discovering subscriptions'
     }
     else { Write-Progress -Activity 'Azure Inventory' -Status '2% Complete.' -PercentComplete 2 -CurrentOperation 'Discovering subscriptions' }
 
@@ -57,7 +58,7 @@ Function Start-AZSCGraphExtraction {
 
     Write-Debug ((Get-Date -Format 'yyyy-MM-dd_HH_mm_ss') + ' - ' + 'Number of Subscriptions Found: ' + $SubCount)
     if (Get-Command Write-ScoutProgress -ErrorAction SilentlyContinue) {
-        Write-ScoutProgress -Activity 'Azure Inventory' -Status '3% Complete.' -PercentComplete 3 -CurrentOperation "$SubCount subscriptions found"
+        Write-ScoutRunProgress -Percent 3 -Stage "$SubCount subscriptions found"
     }
     else { Write-Progress -Activity 'Azure Inventory' -Status '3% Complete.' -PercentComplete 3 -CurrentOperation "$SubCount subscriptions found" }
 
@@ -70,7 +71,7 @@ Function Start-AZSCGraphExtraction {
     }
 
     if (Get-Command Write-ScoutProgress -ErrorAction SilentlyContinue) {
-        Write-ScoutProgress -Activity 'Azure Inventory' -Status '4% Complete.' -PercentComplete 4 -CurrentOperation 'Starting resource extraction'
+        Write-ScoutRunProgress -Percent 4 -Stage 'Starting resource extraction'
     }
     else { Write-Progress -Activity 'Azure Inventory' -Status '4% Complete.' -PercentComplete 4 -CurrentOperation 'Starting resource extraction' }
 
@@ -177,9 +178,9 @@ Function Start-AZSCGraphExtraction {
     Write-Debug ((Get-Date -Format 'yyyy-MM-dd_HH_mm_ss') + ' - ' + 'Number of Retirements: ' + $ResourceRetirements.Count)
 
     if (Get-Command Write-ScoutProgress -ErrorAction SilentlyContinue) {
-        Write-ScoutProgress -Activity 'Azure Inventory' -Status 'Resource extraction complete' -PercentComplete 10
+        Write-ScoutRunProgress -Percent 70 -Stage 'resource extraction complete'
     }
-    else { Write-Progress -Activity 'Azure Inventory' -Status 'Resource extraction complete' -PercentComplete 10 }
+    else { Write-Progress -Activity 'Azure Inventory' -Status 'Resource extraction complete' -PercentComplete 70 }
 
     # Zero-resources guard: an (almost) empty result usually means a permission or scope
     # problem, not an empty tenant (AB#5080). Get-ScoutRawInventory raises its own version of
