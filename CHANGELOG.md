@@ -52,6 +52,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   datasets were empty. The sweep now detects the cmdlets once, warns once naming the missing modules, and reads
   the same data read-only through ARM REST (`Invoke-AzRestMethod`). The misleading "a test stand-in" verbose
   message now says when a module is simply not installed.
+- **A denied Sentinel ingestion query was logged as an error.** A workspace that does not let the identity query
+  its logs (HTTP 403) is now a warning and `NotAssessed`, naming the permission to grant (Log Analytics Reader),
+  instead of an ERROR and `Unavailable`.
 - **Expected answers recorded as failures.** An Azure VMware Solution private cloud without iSCSI multipath is an
   answered `Empty` list. A parent resource deleted between discovery and the child read (404 naming the parent)
   gets the new operation status `ParentDeleted`, which the completeness counts (#104) and diagnostic coverage

@@ -2403,7 +2403,8 @@ function Get-ScoutArmChildResource {
                                         }
                                         catch {
                                             $detail = if ($_.ErrorDetails -and $_.ErrorDetails.Message) { " $($_.ErrorDetails.Message)" } else { '' }
-                                            [pscustomobject]@{ Index = $request.Index; Response = $null; Error = ([string]$_.Exception.Message + $detail); StartedAt = $started }
+                                            $statusCode = 0; try { $statusCode = [int]$_.Exception.Response.StatusCode } catch { $statusCode = 0 }
+                                            [pscustomobject]@{ Index = $request.Index; Response = $null; Error = ([string]$_.Exception.Message + $detail); StatusCode = $statusCode; StartedAt = $started }
                                         }
                                     } | ForEach-Object {
                                         $IngestionDone++
@@ -2462,11 +2463,18 @@ function Get-ScoutArmChildResource {
                             if ($IngestionPrefetch.ContainsKey($WorkspacePosition)) {
                                 $Answered = $IngestionPrefetch[$WorkspacePosition]
                                 $startedAt = $Answered.StartedAt
-                                if ($null -ne $Answered.Error) { throw [string]$Answered.Error }
+                                if ($null -ne $Answered.Error) {
+                                    # Carry the HTTP status over from the runspace so the catch below
+                                    # classifies a 403 exactly as it would an inline failure.
+                                    $batchFailure = [System.InvalidOperationException]::new([string]$Answered.Error)
+                                    if ($Answered.PSObject.Properties['StatusCode'] -and [int]$Answered.StatusCode -gt 0) { $batchFailure.Data['StatusCode'] = [int]$Answered.StatusCode }
+                                    throw $batchFailure
+                                }
                                 $response = $Answered.Response
                             }
                             else {
-                                $response = Invoke-ScoutDiagnosticOperation -Operation {
+                                # WARN: the catch below logs the classified failure (ERROR unless it is a 403).
+                                $response = Invoke-ScoutDiagnosticOperation -FailureLevel WARN -Operation {
                                     Invoke-RestMethod -Uri $uri -Method POST -Authentication Bearer -Token $logToken -ContentType 'application/json' -Body (@{ query = $query; timespan = 'P30D' } | ConvertTo-Json -Compress) -TimeoutSec $IngestionTimeoutSec -ErrorAction Stop
                                 }
                             }
@@ -2522,13 +2530,21 @@ function Get-ScoutArmChildResource {
                         }
                         catch {
                             $failure = Get-ScoutHttpFailure -ErrorRecord $_
-                            Write-AZSCLog -Level ERROR -Message "Sentinel ingestion query for '$ParentName': $($failure.Summary)"
+                            # 403 is a missing permission on that workspace's logs, not a fault: the run
+                            # cannot assess it and says what to grant. It used to be logged as ERROR and
+                            # recorded Unavailable (seen live on two workspaces, #110).
+                            $isDenied = $failure.StatusCode -eq 403
+                            $failureLevel = if ($isDenied) { 'WARN' } else { 'ERROR' }
+                            Write-AZSCLog -Level $failureLevel -Message "Sentinel ingestion query for '$ParentName': $($failure.Summary)"
                             if ($null -ne $CollectionHealth) {
                                 [void]$CollectionHealth.Add([pscustomobject]@{
                                         Dataset = $DatasetName
                                         Operation = 'Query ingestion freshness'
-                                        Status = 'Unavailable'
-                                        Reason = "Workspace '$ParentName': $($_.Exception.Message)"
+                                        Status = if ($isDenied) { 'NotAssessed' } else { 'Unavailable' }
+                                        Reason = if ($isDenied) {
+                                            "Not assessed: workspace '$ParentName' did not allow this identity to query its logs (HTTP 403). Grant Log Analytics Reader on the workspace to collect ingestion freshness."
+                                        }
+                                        else { "Workspace '$ParentName': $($_.Exception.Message)" }
                                         ResourceTypes = @("AZSC/ARMChild/$DatasetName")
                                     })
                             }
@@ -2540,7 +2556,7 @@ function Get-ScoutArmChildResource {
                                         Operation = 'POST query'
                                         Uri = $uri
                                         ApiVersion = 'v1'
-                                        Status = 'Failed'
+                                        Status = if ($isDenied) { 'NotAssessed' } else { 'Failed' }
                                         Count = 0
                                         Reason = $_.Exception.Message
                                         StartedAt = $startedAt.ToString('o')
