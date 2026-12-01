@@ -169,7 +169,7 @@ PrivateData = @{
         IconUri = 'https://raw.githubusercontent.com/Hybrid-Solutions-Cloud/azure-scout/main/docs/public/images/azurescout-icon.svg'
 
         # ReleaseNotes of this module
-        ReleaseNotes = 'v3.18.26 - Defender alerts no longer drop their sheet; Arc operational data is read from the type index instead of three full scans per machine; a failing collector row names itself. Get-AZSCSafeProperty and Get-AZSCCollectedValue called .Contains() on any IDictionary, and a generic Dictionary such as a Defender alert''s ExtendedProperties has no public Contains, so Security/DefenderAlerts threw and was skipped. Both now call it through the interface. When a declarative collector fails on a row, one more WARN line names the resource id and the row-script line and statement (#117).'
+        ReleaseNotes = 'v3.18.26 - Large-tenant runs reach their reports again: collect.json no longer re-serializes the processed inventory and the Draw.io jobs run as thread jobs; throttled Storage child lists wait out the five-minute window; Defender alerts no longer drop their sheet; Arc operational data is read from the type index instead of three full scans per machine; a failing collector row names itself. Get-AZSCSafeProperty and Get-AZSCCollectedValue called .Contains() on any IDictionary, and a generic Dictionary such as a Defender alert''s ExtendedProperties has no public Contains, so Security/DefenderAlerts threw and was skipped. Both now call it through the interface. When a declarative collector fails on a row, one more WARN line names the resource id and the row-script line and statement (#117).'
 
         # Prerelease string of this module
         # Prerelease = ''

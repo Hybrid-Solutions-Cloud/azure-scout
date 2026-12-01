@@ -41,7 +41,7 @@ All collector definitions, source retirement, strict runtime contracts, and repo
 complete. The remaining release steps are package validation, broad test-suite completion, tag, and
 publication. Historical v2 entries below are retained as release history rather than current status.
 
-## Current Release — v3.18.26 — Defender alerts keep their sheet, Arc operational data without full scans, a failing collector row names itself
+## Current Release — v3.18.26 — Large-tenant runs reach their reports, Defender alerts keep their sheet, Arc operational data without full scans, a failing collector row names itself
 
 Defender alerts keep their sheet: `Get-AZSCSafeProperty` and `Get-AZSCCollectedValue` call `IDictionary.Contains` through the interface, so a Defender alert's `ExtendedProperties` (a generic Dictionary) no longer throws. `Hybrid/ArcServerOperationalData`, which took 28 minutes on 2,383 machines, reads its extensions, Advisor recommendations and backup items from the type index instead of three full scans per machine. When a collector fails on a row, a WARN line names the resource id and the row-script line and statement. The assessment's report-inventory merge and `collect.json` write are timed and logged (#117).
 

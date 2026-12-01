@@ -328,6 +328,31 @@ Describe 'Get-ScoutOperationalCollectorEnrichment' {
         @($health | Where-Object { $_.Reason -match 'deleted after discovery' }).Count | Should -Be 1
     }
 
+    It 'records a bare 404 on the resource''s own GET as not assessed, not a warning (#117)' {
+        # Live run 2026-12-01: networkGroupMemberships/default and Databricks scratch disks answered
+        # "ARM returned status 404." with no error code.
+        $widget = [pscustomobject]@{
+            id = '/subscriptions/sub-1/resourceGroups/rg/providers/Microsoft.Contoso/widgets/widget-bare'
+            type = 'microsoft.contoso/widgets'; name = 'widget-bare'; subscriptionId = 'sub-1'; resourceGroup = 'rg'
+        }
+        $health = [System.Collections.Generic.List[object]]::new()
+        function global:Invoke-AzRestMethod {
+            param($Path,$Uri,$Method,$Payload,$ErrorAction)
+            $null=$Uri,$Method,$Payload,$ErrorAction
+            if ($Path -match '/providers/Microsoft\.Contoso\?') {
+                return [pscustomobject]@{ StatusCode=200; Content='{"resourceTypes":[{"resourceType":"widgets","apiVersions":["2025-06-01"]}]}' }
+            }
+            if ($Path -match '/widgets/widget-bare\?') { return [pscustomobject]@{ StatusCode=404; Content='' } }
+            [pscustomobject]@{ StatusCode=200; Content='{"value":[]}' }
+        }
+
+        $rows = @(Get-ScoutOperationalCollectorEnrichment -Resources @($widget) -Subscriptions @() -IncludeProviderResourceDetails -CollectionHealth $health -WarningVariable Warnings)
+        @($Warnings).Count | Should -Be 0
+        $detail = $rows | Where-Object type -eq 'AZSC/ProviderDetail'
+        $detail.properties.Payload.__AZSCStatus | Should -Be 'ParentDeleted'
+        @($health | Where-Object Status -ne 'NotAssessed').Count | Should -Be 0
+    }
+
     It 'contains a failed parent request while producing other envelopes' {
         function global:Invoke-AzRestMethod { param($Path,$Method,$Payload,$ErrorAction) $null=$Method,$Payload,$ErrorAction; if($Path -match 'vm-1/providers/microsoft.insights/metrics'){throw 'metrics denied'}; [pscustomobject]@{StatusCode=200;Content='{}'} }
         $Rows=@(Get-ScoutOperationalCollectorEnrichment -Resources $script:Resources -Subscriptions @() -WarningVariable Warnings)

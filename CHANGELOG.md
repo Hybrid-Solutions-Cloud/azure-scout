@@ -7,9 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [3.18.26] - 2026-12-01 - Defender alerts keep their sheet, Arc operational data without full scans, a failing collector row names itself
+## [3.18.26] - 2026-12-01 - Large-tenant runs reach their reports, Defender alerts keep their sheet, Arc operational data without full scans, throttled reads wait it out
 
 ### Fixed
+
+- **An 89-subscription run never wrote its reports (#117).** After processing, the assessment merged the
+  processed inventory (about 457,000 rows, already on disk in the run's `ReportCache`) into its input and then
+  serialized all of it again into `collect.json` with `ConvertTo-Json -Depth 100`. That write ran for hours and
+  the reports, which come after it, were never built. `collect.json` now records the cache folder
+  (`_reportInventoryCache`) instead of its rows, and `-FromCollect` rebuilds the processed inventory from that
+  folder. The in-run report still gets the full inventory in memory.
+- **Compute/VirtualMachine failed and was skipped: "Cannot index into a null array" (#117).** A VM row with no
+  `properties` block made the row script index into `$null` (`$data.PSObject.Properties['timeCreated']` and
+  `['licenseType']`), and one such VM dropped the whole Virtual Machines sheet. Both reads now go through
+  `Get-AZSCSafeProperty`; the row is written with those two columns blank.
+- **The Draw.io diagram failed with an empty "Remote transport error" (#117).** The subscription, organization
+  and network diagram jobs were out-of-process `Start-Job`s, so the whole inventory was serialized into child
+  processes; on a large tenant that broke the transport. They now run as thread jobs, which share the objects,
+  and a job that does fail names itself, its state and its reason.
+- **Throttled Storage child lists were lost (#117).** Storage throttles list calls per five-minute window. The
+  child-resource reader gave up after five attempts over about 15 seconds, and 39 blob container, file share
+  and queue lists were skipped on that run. A 429 now gets ten attempts with waits up to 60 seconds, honouring
+  `Retry-After`. A TCP connect failure ("A connection attempt failed because the connected party did not properly
+  respond") is now retried too; it lost one SQL database's TDE read.
+- **A bare 404 on a resource's own GET was a warning (#117).** Databricks scratch disks and NICs (short-lived)
+  and `virtualNetworks/.../networkGroupMemberships/default` (listed by Resource Graph, not served by ARM) answered
+  404 with no error code. They are now not assessed with that reason, like a resource deleted after discovery.
+- **A recovered Resource Graph payload-too-large logged two ERROR lines (#117).** The query restarted with smaller
+  pages and succeeded, but the run log showed `[ERROR] Operation returned an invalid status code 'BadRequest'`. The
+  page reader handles every failure itself, so the SDK failure is now logged at INFO; a page that really fails is
+  still a WARN with collection health.
 
 - **Security/DefenderAlerts failed and was skipped (#117).** `Get-AZSCSafeProperty` and `Get-AZSCCollectedValue`
   called `.Contains()` on any `IDictionary`. A generic `Dictionary[K,V]`, such as a Defender alert's

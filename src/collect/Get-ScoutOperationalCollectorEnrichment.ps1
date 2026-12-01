@@ -467,6 +467,18 @@ function Get-ScoutOperationalCollectorEnrichment {
                     Add-ScoutOperationalHealth -Dataset $Dataset -Status NotAssessed -ParentId $ParentId -Reason $reason
                     return [PSCustomObject]@{ __AZSCStatus = 'ParentDeleted'; Reason = $reason }
                 }
+                # #117: the resource's own GET answered a bare 404 with no error code at all ("ARM
+                # returned status 404."). Seen live for Databricks scratch disks and NICs (short-lived)
+                # and for virtualNetworks/.../networkGroupMemberships/default, which Resource Graph lists
+                # but ARM does not serve. Either way there is nothing to read; it is not a failure.
+                # A 404 that names a cause (bad API version, unregistered type) still falls through.
+                if ($StatusCode -eq 404 -and $requestIsParent -and
+                    $Message -notmatch '(?i)InvalidApiVersion|NoRegisteredApiVersion|supported api-versions|InvalidResourceType|NoRegisteredProviderFound|SubscriptionNotRegistered|MissingSubscriptionRegistration') {
+                    $reason = "Not assessed: Azure Resource Manager has no record of '$parentName' (HTTP 404 on its own GET) -- removed after discovery, or a Resource Graph record ARM does not serve."
+                    Complete-ScoutOperationalRequest -Dataset $Dataset -Timer $requestTimer -Status NotSupported -Attempts $Attempt
+                    Add-ScoutOperationalHealth -Dataset $Dataset -Status NotAssessed -ParentId $ParentId -Reason $reason
+                    return [PSCustomObject]@{ __AZSCStatus = 'ParentDeleted'; Reason = $reason }
+                }
 
                 if ($StatusCode -eq 403 -and $Message -match '(?i)AuthorizationFailed|does not have authorization') {
                     return Register-ScoutOperationalDenied -Dataset $Dataset -ParentId $ParentId -Message $Message -Timer $requestTimer -Attempts $Attempt

@@ -264,7 +264,7 @@ BeforeAll {
     # not one -- that is the defect this file exists to catch.
     $script:AllowedDifference = @(
         @{ Pattern = '^_meta\.generatedOn$|^discovery\.GeneratedAt$'; Reason = 'Timestamps of two separate runs.' }
-        @{ Pattern = '^_reportInventory(\.|$)'; Reason = 'The processed inventory report cache (one entry per inventory collector). Only a run that performed the inventory pass has one; an assessment-only run performs no inventory.' }
+        @{ Pattern = '^_reportInventory(Cache)?(\.|$)'; Reason = 'The processed inventory report cache (one entry per inventory collector). Only a run that performed the inventory pass has one; an assessment-only run performs no inventory. collect.json records its folder (_reportInventoryCache) rather than its rows (#117).' }
         @{ Pattern = '^entraResources$'; Reason = 'Entra ID objects come from the inventory pass (Start-AZSCEntraExtraction). The assessment collect layer has no Entra/Graph inventory path by design (Invoke-ScoutAssessmentCore, -Scope note); the identity datasets it needs it reads directly.' }
         @{ Pattern = '^domains\.identity\.directoryRoles\.'; Reason = 'Directory role assignments are shaped from the Entra rows above and make no Graph call of their own (Get-ScoutDirectoryRolePosture). Without the inventory pass it reports Collected = false with a Reason -- honest, and no rule reads it.' }
         @{ Pattern = '^discovery\.(Resources|Relationships|Summary\.|Status$|StatusReason$|CollectionHealth$)|^_meta\.collectionHealth$'; Reason = 'The universal discovery index is as wide as the pass that fed it. The inventory pass also reads every other Resource Graph table (Get-ScoutResourceGraphDiscoveryTable), the Resource Manager cross-check, support tickets and provider detail, so it lists more resources and carries more collection-health rows; the assessment-only collect says so with discovery.Status = Partial. A combined run replaces the block with the processed inventory cache (which has no Status), hence Status/StatusReason differ too.' }
@@ -303,6 +303,29 @@ Describe 'Collect parity -- assessment-only and combined produce the same collec
         $unexplained = @($script:Differences | Where-Object { -not (Test-ParityAllowed -Path $_.Path) })
         ($unexplained | ForEach-Object { '{0}  assessment-only={1}  combined={2}' -f $_.Path, $_.AssessmentOnly, $_.Combined }) -join "`n" |
             Should -BeNullOrEmpty -Because 'a dataset the two modes collect differently scores differently depending on the command line'
+    }
+
+    It 'collect.json names the inventory cache instead of carrying its rows (#117)' {
+        $script:Combined.PSObject.Properties['_reportInventory'] | Should -BeNullOrEmpty
+        [string]$script:Combined._reportInventoryCache | Should -Be ([System.IO.Path]::GetFullPath((Join-Path $TestDrive 'combined/ReportCache')))
+    }
+
+    It '-FromCollect rebuilds the processed inventory from the cache collect.json names (#117)' {
+        $file = Get-ChildItem -LiteralPath (Join-Path $TestDrive 'combined') -Filter collect.json -Recurse | Select-Object -First 1
+        $file | Should -Not -BeNullOrEmpty
+        . (Join-Path $script:Root 'src/report/Import-ScoutReportInventory.ps1')
+        Mock -CommandName Import-ScoutReportInventory -MockWith {
+            param($Collect, $ReportCachePath)
+            $global:ScoutParityRebuiltFrom = $ReportCachePath
+            $Collect | Add-Member -NotePropertyName _reportInventory -NotePropertyValue ([ordered]@{}) -Force
+            $Collect
+        }
+        try {
+            $null = Invoke-ScoutAssessmentCore -Assessment @('All') -Scope All -TenantID 'tenant-x' -CollectOnly -FromCollect $file.FullName `
+                -OutputPath (Join-Path $TestDrive 'from-collect') -WarningAction SilentlyContinue 6>$null 3>$null
+            $global:ScoutParityRebuiltFrom | Should -Be ([string]$script:Combined._reportInventoryCache)
+        }
+        finally { Remove-Variable -Name ScoutParityRebuiltFrom -Scope Global -ErrorAction SilentlyContinue }
     }
 
     It 'every allow-list entry is still needed (no stale justification)' {
