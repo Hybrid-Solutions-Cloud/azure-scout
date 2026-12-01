@@ -42,7 +42,7 @@ $ResUCount = 1
                 $provisioningState = if ((Get-AZSCSafeProperty -InputObject $data -Path 'provisioningState' -Enumerate)) { (Get-AZSCSafeProperty -InputObject $data -Path 'provisioningState' -Enumerate) } else { 'Unknown' }
 
                 # Get associated flow logs
-                $flowLogs = $Resources | Where-Object {
+                $flowLogs = (Get-AZSCResourcesOfType -Resources $Resources -Type 'Microsoft.Network/networkWatchers/flowLogs') | Where-Object {
                     $_.TYPE -eq 'Microsoft.Network/networkWatchers/flowLogs' -and
                     $_.id -like "$($1.id)/*"
                 }
@@ -56,7 +56,7 @@ $ResUCount = 1
                 $flowLogStr = if ($flowLogNames.Count -gt 0) { $flowLogNames -join ', ' } else { 'None' }
 
                 # Get connection monitors
-                $connMonitors = $Resources | Where-Object {
+                $connMonitors = (Get-AZSCResourcesOfType -Resources $Resources -Type 'Microsoft.Network/networkWatchers/connectionMonitors') | Where-Object {
                     $_.TYPE -eq 'Microsoft.Network/networkWatchers/connectionMonitors' -and
                     $_.id -like "$($1.id)/*"
                 }
@@ -70,7 +70,7 @@ $ResUCount = 1
                 $connMonitorStr = if ($connMonitorNames.Count -gt 0) { $connMonitorNames -join ', ' } else { 'None' }
 
                 # Check for packet captures (typically short-lived, might be 0)
-                $packetCaptures = $Resources | Where-Object {
+                $packetCaptures = (Get-AZSCResourcesOfType -Resources $Resources -Type 'Microsoft.Network/networkWatchers/packetCaptures') | Where-Object {
                     $_.TYPE -eq 'Microsoft.Network/networkWatchers/packetCaptures' -and
                     $_.id -like "$($1.id)/*"
                 }

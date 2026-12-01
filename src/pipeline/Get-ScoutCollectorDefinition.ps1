@@ -108,7 +108,7 @@ function Get-ScoutCollectorDefinition {
                         if ($ComParameter.Count -gt 0) { 'New-Object -Com' }
                         continue
                     }
-                    if ($CommandName -and $CommandName -notin @('Get-AZSCSafeProperty', 'Get-AZSCIdSegment', 'Get-AZSCCollectedValue') -and
+                    if ($CommandName -and $CommandName -notin @('Get-AZSCSafeProperty', 'Get-AZSCIdSegment', 'Get-AZSCCollectedValue', 'Get-AZSCResourcesOfType', 'Find-AZSCResource') -and
                         ($CommandName -match '^(Get-Az|Invoke-Az|New-Az|Set-Az|Connect-Az|Get-Msol|Get-Mg|Invoke-Mg)' -or
                          $CommandName -in @('Search-AzGraph', 'Invoke-RestMethod', 'Invoke-WebRequest'))) {
                         $CommandName

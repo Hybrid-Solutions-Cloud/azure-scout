@@ -412,9 +412,7 @@ $vmnic = foreach ($netinterface in $nic)
                         # Operational values are pre-fetched once during collection and carried on
                         # a typed envelope.  Keeping the old payload-level shaping here preserves
                         # the report contract without performing network I/O in a collector.
-                        $OperationalEnvelope = @($Resources | Where-Object {
-                            $_.TYPE -eq 'AZSC/Operational/VirtualMachine' -and $_.id -eq $1.id
-                        }) | Select-Object -First 1
+                        $OperationalEnvelope = @((Find-AZSCResource -Resources $Resources -Type 'AZSC/Operational/VirtualMachine' -Id $1.id)) | Select-Object -First 1
                         $Operational = Get-AZSCSafeProperty -InputObject $OperationalEnvelope -Path 'properties'
                         $avgCpu = 'N/A'; $avgMem = 'N/A'
                         $CpuValues = @(Get-AZSCSafeProperty -InputObject $Operational -Path 'CpuMetrics.value.timeseries.data.average' -Enumerate | Where-Object { $_ -ne $null })

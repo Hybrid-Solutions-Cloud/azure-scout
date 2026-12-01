@@ -56,7 +56,7 @@ $ResUCount = 1
             # ---- Extensions summary ----
             # An extension id shorter than nine segments makes the fixed [8] index return $null
             # rather than throw once it is guarded on segment count.
-            $vmExts = $Resources | Where-Object {
+            $vmExts = (Get-AZSCResourcesOfType -Resources $Resources -Type 'microsoft.compute/virtualmachines/extensions') | Where-Object {
                 $_.TYPE -eq 'microsoft.compute/virtualmachines/extensions' -and
                 (Get-AZSCIdSegment -Id $_.id -Index 8) -eq $1.NAME
             }
@@ -94,9 +94,7 @@ $ResUCount = 1
 
             # Patch assessment is collected once and attached to the VM's typed operational
             # envelope.  The processing/reporting phase is intentionally network-free.
-            $OperationalEnvelope = @($Resources | Where-Object {
-                $_.TYPE -eq 'AZSC/Operational/VMOperationalData' -and $_.id -eq $1.id
-            }) | Select-Object -First 1
+            $OperationalEnvelope = @((Find-AZSCResource -Resources $Resources -Type 'AZSC/Operational/VMOperationalData' -Id $1.id)) | Select-Object -First 1
             $PatchAssessment = Get-AZSCSafeProperty -InputObject $OperationalEnvelope -Path 'properties.PatchAssessment'
             $pendingCritical  = 'N/A'; $pendingImportant = 'N/A'; $lastPatchTime = 'N/A'
             if ($PatchAssessment -and -not (Get-AZSCSafeProperty -InputObject $PatchAssessment -Path '__AZSCError') -and -not (Get-AZSCSafeProperty -InputObject $PatchAssessment -Path '__AZSCStatus')) {

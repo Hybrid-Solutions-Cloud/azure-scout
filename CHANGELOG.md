@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.18.25] - 2026-12-01 - collectors look rows up by id instead of searching everything
+
+### Fixed
+
+- **Collectors searched every resource once per row (#110).** Twenty-one collectors found a related row (a parent
+  workspace or account, a VM's or Arc machine's operational data, a Network Watcher's flow logs) with
+  `$Resources | Where-Object { ... $1.id ... }` inside their per-row loop. On a 90-subscription tenant with
+  281,529 rows, `Compute/VirtualMachine` alone took 45 minutes. They now use `Find-AZSCResource` and
+  `Get-AZSCResourcesOfType` (in `src/Get-AZSCIdSegment.ps1`), which index the resource list once by id, by type
+  and by type plus id, and return the same rows in the same order; the committed golden output of every collector
+  is unchanged.
+
+### Added
+
+- **Supplemental datasets are timed.** The diagram, Security Center, policy, Advisor and subscription jobs that
+  run after collection now each log `Supplemental job <name> started` and `... finished: rows=N; elapsed=...`
+  and show on the progress line. That step had taken almost two hours on a large tenant with nothing logged.
+
 ## [3.18.24] - 2026-11-30 - the discovery index on large tenants, clearer run messages, and deleted resources are not failures
 
 ### Changed

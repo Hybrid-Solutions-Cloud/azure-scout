@@ -18,7 +18,7 @@
     RowLoopVariable = '1'
 
     Preamble = @'
-$account = $Resources | Where-Object { $_.id -eq $1.PARENTID } | Select-Object -First 1
+$account = (Find-AZSCResource -Resources $Resources -Id $1.PARENTID) | Select-Object -First 1
                         $sub1 = $SUB | Where-Object { $_.Id -eq $1.subscriptionId }
                         $ResUCount = 1
                         $dData = $1.properties
