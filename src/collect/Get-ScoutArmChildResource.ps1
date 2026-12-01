@@ -954,9 +954,14 @@ function Get-ScoutArmChildResource {
                 # ARM's Retry-After header, capped at 60 s, over up to five attempts. With the sweep
                 # running eight requests at once, the old 0.5/1 s retries could exhaust before a
                 # per-subscription throttle window reopened (AB#9300).
+                # A 429 gets a longer budget (#117): Storage throttles list calls per five-minute
+                # window (List_ObservationWindow_00:05:00), so five attempts spread over ~15 s gave up
+                # long before the window reopened and 39 storage child lists were lost on an
+                # 89-subscription run. Ten attempts with the 60 s cap wait out about four minutes.
                 $maxTransportAttempts = 5
+                $maxThrottleAttempts = 10
                 $response = $null
-                for ($transportAttempt = 1; $transportAttempt -le $maxTransportAttempts; $transportAttempt++) {
+                for ($transportAttempt = 1; $transportAttempt -le $maxThrottleAttempts; $transportAttempt++) {
                     try {
                         $response = if ($Mode -eq 'Direct') {
                             Invoke-WebRequest -Uri $requestUri -Method GET -Headers @{ Authorization = $Authorization } `
@@ -966,7 +971,8 @@ function Get-ScoutArmChildResource {
                             Invoke-ScoutDiagnosticOperation -Operation { Invoke-AzRestMethod @restParameters }
                         }
                         $transientStatus = if ($null -ne $response -and $response.PSObject.Properties['StatusCode']) { [int]$response.StatusCode } else { 0 }
-                        if ($transportAttempt -lt $maxTransportAttempts -and $transientStatus -in @(429, 500, 502, 503, 504)) {
+                        $attemptBudget = if ($transientStatus -eq 429) { $maxThrottleAttempts } else { $maxTransportAttempts }
+                        if ($transportAttempt -lt $attemptBudget -and $transientStatus -in @(429, 500, 502, 503, 504)) {
                             $waitMs = 1000 * [Math]::Pow(2, $transportAttempt - 1)
                             $headers = if ($response.PSObject.Properties['Headers']) { $response.Headers } else { $null }
                             if ($null -ne $headers) {
@@ -990,7 +996,10 @@ function Get-ScoutArmChildResource {
                         # budget: they fail fast and usually recover.
                         $transportMessage = [string]$_.Exception.Message
                         $isClientTimeout = $transportMessage -match '(?i)HttpClient\.Timeout'
-                        if (-not $isClientTimeout -and $transportAttempt -lt $maxTransportAttempts -and $transportMessage -match '(?i)error occurred while sending the request|transport connection|forcibly closed|timed out|TaskCanceled|operation was canceled|connection (was )?(closed|reset|aborted)|No such host is known') {
+                        # "A connection attempt failed because the connected party did not properly
+                        # respond" is a TCP connect failure, not a hung request: it lost a SQL
+                        # database's TDE read on an 89-subscription run (#117).
+                        if (-not $isClientTimeout -and $transportAttempt -lt $maxTransportAttempts -and $transportMessage -match '(?i)error occurred while sending the request|transport connection|forcibly closed|timed out|TaskCanceled|operation was canceled|connection (was )?(closed|reset|aborted)|connection attempt failed|did not properly respond|No such host is known') {
                             Start-Sleep -Milliseconds ([int](1000 * [Math]::Pow(2, $transportAttempt - 1)))
                             continue
                         }

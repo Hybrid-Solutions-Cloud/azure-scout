@@ -822,7 +822,10 @@ function Get-ScoutRawInventory {
             if ($ManagementGroupId -and -not $Batch) { $params.ManagementGroup = $ManagementGroupId }
 
             try {
-                return Invoke-ScoutDiagnosticOperation -Operation { Search-AzGraph @params }
+                # INFO, not ERROR (#117): every failure is handled below -- payload too large restarts
+                # with smaller pages, throttling retries, anything else is a WARN with collection
+                # health. A recovered 'ResponsePayloadTooLarge' read as two ERROR lines in the run log.
+                return Invoke-ScoutDiagnosticOperation -FailureLevel INFO -Operation { Search-AzGraph @params }
             }
             catch {
                 $errText = $_.Exception.Message

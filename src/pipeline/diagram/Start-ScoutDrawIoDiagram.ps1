@@ -101,7 +101,7 @@ function Start-AZSCDrawIODiagram {
     else
     {
         ('DrawIOCoreFile - '+(get-date -Format 'yyyy-MM-dd_HH_mm_ss')+' - Starting Subscription Job') | Out-File -FilePath $LogFile -Append
-        $diagramJobs.Add((Start-Job -Name "Diagram_Subscriptions_$diagramRunToken" -ScriptBlock {
+        $diagramJobs.Add((Start-ThreadJob -Name "Diagram_Subscriptions_$diagramRunToken" -ScriptBlock {
             try
                 {
                     Import-Module $($args[4])
@@ -132,7 +132,7 @@ function Start-AZSCDrawIODiagram {
     else
     {
         ('DrawIOCoreFile - '+(get-date -Format 'yyyy-MM-dd_HH_mm_ss')+' - Starting Organization Job') | Out-File -FilePath $LogFile -Append
-        $diagramJobs.Add((Start-Job -Name "Diagram_Organization_$diagramRunToken" -ScriptBlock {
+        $diagramJobs.Add((Start-ThreadJob -Name "Diagram_Organization_$diagramRunToken" -ScriptBlock {
             try
             {
                 Import-Module $($args[3])
@@ -167,7 +167,7 @@ function Start-AZSCDrawIODiagram {
     else
     {
         ('DrawIOCoreFile - '+(get-date -Format 'yyyy-MM-dd_HH_mm_ss')+' - Starting Network Topology Job') | Out-File -FilePath $LogFile -Append
-        $diagramJobs.Add((Start-Job -Name "Diagram_NetworkTopology_$diagramRunToken" -ScriptBlock {
+        $diagramJobs.Add((Start-ThreadJob -Name "Diagram_NetworkTopology_$diagramRunToken" -ScriptBlock {
             try
             {
                 Import-Module $($args[9])
@@ -191,6 +191,17 @@ function Start-AZSCDrawIODiagram {
         ('DrawIOCoreFile - '+(get-date -Format 'yyyy-MM-dd_HH_mm_ss')+' - Getting Log Details from Jobs') | Out-File -FilePath $LogFile -Append
 
         foreach ($DiagramJob in $diagramJobs) {
+            # A failed job must say which job and why: Receive-Job alone can surface only
+            # 'Remote transport error: .' with no state or child reason.
+            if ($DiagramJob.State -ne 'Completed') {
+                $reason = ''
+                try { if ($DiagramJob.JobStateInfo.Reason) { $reason = [string]$DiagramJob.JobStateInfo.Reason.Message } } catch { $reason = '' }
+                $childErr = @()
+                try { $childErr = @($DiagramJob.ChildJobs | ForEach-Object { if ($_.JobStateInfo.Reason) { '[' + $_.Name + ' ' + $_.State + '] ' + $_.JobStateInfo.Reason.Message } }) } catch { $childErr = @() }
+                $detail = "Diagram job '$($DiagramJob.Name)' ended in state $($DiagramJob.State). Reason: '$reason'. Child jobs: $($childErr -join '; ')"
+                ('DrawIOCoreFile - '+(get-date -Format 'yyyy-MM-dd_HH_mm_ss')+' - Error: '+$detail) | Out-File -FilePath $LogFile -Append
+                Write-Warning $detail
+            }
             $Logger = Receive-Job -Job $DiagramJob
             foreach ($LogEntry in $Logger) {
                 $LogEntry | Out-File -FilePath $LogFile -Append

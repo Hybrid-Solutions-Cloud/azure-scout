@@ -338,6 +338,20 @@ function Invoke-ScoutAssessmentCore {
     Write-ScoutAssessmentLog -Level 'VERBOSE' -Message "Assessment collect started: source=$collectSource."
     if ($FromCollect) {
         $collect = $fromCollectData
+        # #117: collect.json names the run's ReportCache instead of carrying the processed inventory.
+        $cacheProperty = $collect.PSObject.Properties['_reportInventoryCache']
+        if ($cacheProperty -and -not $collect.PSObject.Properties['_reportInventory']) {
+            $cachedPath = [string]$cacheProperty.Value
+            if ($cachedPath -and (Test-Path -LiteralPath $cachedPath -PathType Container)) {
+                if (-not (Get-Command Import-ScoutReportInventory -ErrorAction SilentlyContinue)) {
+                    . (Join-Path $PSScriptRoot 'report/Import-ScoutReportInventory.ps1')
+                }
+                $collect = Import-ScoutReportInventory -Collect $collect -ReportCachePath $cachedPath
+            }
+            else {
+                Write-ScoutAssessmentLog -Level 'WARN' -Message "collect.json refers to the inventory cache '$cachedPath', which is not there; the report will not list the processed inventory."
+            }
+        }
     }
     else {
         # There is no Entra/Graph collection path in this platform's Collect layer
@@ -530,9 +544,30 @@ function Invoke-ScoutAssessmentCore {
             if (-not (Get-Command Import-ScoutReportInventory -ErrorAction SilentlyContinue)) {
                 . (Join-Path $PSScriptRoot 'report/Import-ScoutReportInventory.ps1')
             }
+            # Timed and logged (#117): on an 89-subscription run this step and the collect.json write
+            # below ran for hours with no log line, and the run looked stuck after "Extraction finished".
+            $stepTimer = [System.Diagnostics.Stopwatch]::StartNew()
+            Write-ScoutAssessmentLog -Level 'VERBOSE' -Message "Assessment report-inventory merge started: cache=$ReportCachePath."
             $collect = Import-ScoutReportInventory -Collect $collect -ReportCachePath $ReportCachePath
+            Write-ScoutAssessmentLog -Level 'VERBOSE' -Message ('Assessment report-inventory merge finished: elapsed={0}' -f $stepTimer.Elapsed.ToString('dd\:hh\:mm\:ss\.fff'))
         }
-        $collect | ConvertTo-Json -Depth 100 | Out-File "$runPath/collect.json"
+        $stepTimer = [System.Diagnostics.Stopwatch]::StartNew()
+        Write-ScoutAssessmentLog -Level 'VERBOSE' -Message "Assessment collect.json write started: path=$runPath/collect.json."
+        # #117: the processed inventory (_reportInventory) is every row of every collector -- 457k rows on
+        # an 89-subscription tenant -- and it is already on disk in the run's ReportCache. Serialising it
+        # again through ConvertTo-Json -Depth 100 is what kept that run from ever reaching its reports.
+        # collect.json records where the cache is instead; -FromCollect rebuilds it from there.
+        $collectFile = $collect
+        if ($collect.PSObject.Properties['_reportInventory'] -and $ReportCachePath) {
+            $collectFile = [pscustomobject][ordered]@{}
+            foreach ($property in $collect.PSObject.Properties) {
+                if ($property.Name -eq '_reportInventory') { continue }
+                $collectFile | Add-Member -NotePropertyName $property.Name -NotePropertyValue $property.Value
+            }
+            $collectFile | Add-Member -NotePropertyName _reportInventoryCache -NotePropertyValue ([System.IO.Path]::GetFullPath($ReportCachePath))
+        }
+        $collectFile | ConvertTo-Json -Depth 100 | Out-File "$runPath/collect.json"
+        Write-ScoutAssessmentLog -Level 'VERBOSE' -Message ('Assessment collect.json write finished: elapsed={0}' -f $stepTimer.Elapsed.ToString('dd\:hh\:mm\:ss\.fff'))
     }
     $collectTimer.Stop()
     Write-ScoutAssessmentLog -Level 'VERBOSE' -Message (

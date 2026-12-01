@@ -156,6 +156,40 @@ Describe 'Get-ScoutArmChildResource - supported-dataset contract' {
         @($health | Where-Object Status -eq 'Unavailable').Count | Should -Be 0
     }
 
+    It 'waits out a Storage list throttle longer than the general retry budget (#117)' {
+        $parent = Get-TestParent -Type 'microsoft.storage/storageaccounts' -Name 'st1' -Kind 'StorageV2'
+        $script:ThrottleCount = 0
+        Mock Start-Sleep { }
+        Mock Invoke-AzRestMethod {
+            if ($Path -match '/queueServices/default/queues' -and $script:ThrottleCount -lt 7) {
+                $script:ThrottleCount++
+                return [pscustomobject]@{ StatusCode = 429; Content = '{"error":{"code":"TooManyRequests","message":"List_ObservationWindow_00:05:00"}}' }
+            }
+            [pscustomobject]@{ StatusCode = 200; Content = '{"value":[{"id":"q1","name":"q1"}]}' }
+        }
+        $health = [System.Collections.Generic.List[object]]::new()
+        $rows = @(Get-ScoutArmChildResource -Resources @($parent) -Dataset StorageQueues -CollectionHealth $health -WarningAction SilentlyContinue)
+        $script:ThrottleCount | Should -Be 7
+        $rows.Count | Should -BeGreaterThan 0
+        @($health | Where-Object Status -eq 'Unavailable').Count | Should -Be 0
+    }
+
+    It 'retries a TCP connect failure (#117)' {
+        $parent = Get-TestParent -Type 'microsoft.storage/storageaccounts' -Name 'st1' -Kind 'StorageV2'
+        $script:DropCount = 0
+        Mock Start-Sleep { }
+        Mock Invoke-AzRestMethod {
+            if ($Path -match '/blobServices/default/containers' -and $script:DropCount -lt 1) {
+                $script:DropCount++
+                throw 'A connection attempt failed because the connected party did not properly respond after a period of time. (management.azure.com:443)'
+            }
+            [pscustomobject]@{ StatusCode = 200; Content = '{"value":[{"id":"c1","name":"c1"}]}' }
+        }
+        $rows = @(Get-ScoutArmChildResource -Resources @($parent) -Dataset StorageBlobContainers -WarningAction SilentlyContinue)
+        $script:DropCount | Should -Be 1
+        $rows.Count | Should -BeGreaterThan 0
+    }
+
     It 'records an unregistered resource provider once per subscription as not assessed, without warnings' {
         # Live run: one warning per NSG and the whole dataset Unavailable because a subscription
         # had not registered microsoft.insights. That is a stated gap, not a failure.

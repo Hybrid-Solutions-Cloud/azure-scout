@@ -7,6 +7,60 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.18.26] - 2026-12-01 - Large-tenant runs reach their reports, Defender alerts keep their sheet, Arc operational data without full scans, throttled reads wait it out
+
+### Fixed
+
+- **An 89-subscription run never wrote its reports (#117).** After processing, the assessment merged the
+  processed inventory (about 457,000 rows, already on disk in the run's `ReportCache`) into its input and then
+  serialized all of it again into `collect.json` with `ConvertTo-Json -Depth 100`. That write ran for hours and
+  the reports, which come after it, were never built. `collect.json` now records the cache folder
+  (`_reportInventoryCache`) instead of its rows, and `-FromCollect` rebuilds the processed inventory from that
+  folder. The in-run report still gets the full inventory in memory.
+- **Compute/VirtualMachine failed and was skipped: "Cannot index into a null array" (#117).** A VM row with no
+  `properties` block made the row script index into `$null` (`$data.PSObject.Properties['timeCreated']` and
+  `['licenseType']`), and one such VM dropped the whole Virtual Machines sheet. Both reads now go through
+  `Get-AZSCSafeProperty`; the row is written with those two columns blank.
+- **The Draw.io diagram failed with an empty "Remote transport error" (#117).** The subscription, organization
+  and network diagram jobs were out-of-process `Start-Job`s, so the whole inventory was serialized into child
+  processes; on a large tenant that broke the transport. They now run as thread jobs, which share the objects,
+  and a job that does fail names itself, its state and its reason.
+- **Throttled Storage child lists were lost (#117).** Storage throttles list calls per five-minute window. The
+  child-resource reader gave up after five attempts over about 15 seconds, and 39 blob container, file share
+  and queue lists were skipped on that run. A 429 now gets ten attempts with waits up to 60 seconds, honouring
+  `Retry-After`. A TCP connect failure ("A connection attempt failed because the connected party did not properly
+  respond") is now retried too; it lost one SQL database's TDE read.
+- **A bare 404 on a resource's own GET was a warning (#117).** Databricks scratch disks and NICs (short-lived)
+  and `virtualNetworks/.../networkGroupMemberships/default` (listed by Resource Graph, not served by ARM) answered
+  404 with no error code. They are now not assessed with that reason, like a resource deleted after discovery.
+- **A recovered Resource Graph payload-too-large logged two ERROR lines (#117).** The query restarted with smaller
+  pages and succeeded, but the run log showed `[ERROR] Operation returned an invalid status code 'BadRequest'`. The
+  page reader handles every failure itself, so the SDK failure is now logged at INFO; a page that really fails is
+  still a WARN with collection health.
+
+- **Security/DefenderAlerts failed and was skipped (#117).** `Get-AZSCSafeProperty` and `Get-AZSCCollectedValue`
+  called `.Contains()` on any `IDictionary`. A generic `Dictionary[K,V]`, such as a Defender alert's
+  `ExtendedProperties`, implements `IDictionary.Contains` explicitly. PowerShell finds no overload for it, so
+  reading `ExtendedProperties.Tactics` threw `Cannot find an overload for "Contains"` and the whole Defender
+  Alerts sheet was dropped. Both helpers now call it through the interface.
+- **Hybrid/ArcServerOperationalData took 28 minutes (#117).** For every Arc machine, its per-row preamble
+  collected the machine extensions, Advisor recommendations and backup items by testing every resource in the
+  run: three scans of about 251,000 rows for each of 2,383 machines. It now reads them from the type index
+  (`Get-AZSCResourcesOfType`) that 3.18.25 added, with the same rows in the same order.
+
+### Added
+
+- **A collector row failure names the row and the statement (#117).** When a declarative collector fails on a
+  row, one more WARN line now gives the collector, the resource id, and the row-script line and statement:
+  `Collector VirtualMachine failed on resource '<id>' at row script line N: <statement>: <message>`.
+  The contained-collector warning and its wording are unchanged. On the 89-subscription 3.18.25 run,
+  `Compute/VirtualMachine` failed with `Cannot index into a null array` and nothing said which VM or where.
+  The next run will say both.
+- **The assessment's report-inventory merge and `collect.json` write are timed and logged (#117).** On that run
+  nothing was logged after 11:01 for three hours, and no report was written. The run had merged about 457,000
+  cached rows into the assessment input and serialized them to `collect.json` with no log line, so it looked
+  stuck after "Extraction finished". Each step now logs when it starts and finishes, with elapsed time.
+
 ## [3.18.25] - 2026-12-01 - collectors look rows up by id instead of searching everything
 
 ### Fixed

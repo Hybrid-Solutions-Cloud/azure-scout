@@ -254,6 +254,64 @@ Describe 'Golden collector proof - coverage and independence' {
         $Rows = @(Invoke-ScoutDeclarativeCollector -Definition $Definition -Context $Context)
         @($Rows | Where-Object { $_['Est. Monthly Cost (USD)'] -eq 42.5 }).Count | Should -BeGreaterThan 0
     }
+
+    It 'returns a row for a sparse VM (<Shape>) instead of failing on a null index (#117)' -Tag 'Runtime' -ForEach @(
+        @{ Shape = 'minimal properties'; HasProperties = $true }
+        @{ Shape = 'null properties'; HasProperties = $false }
+    ) {
+        # `$null.PSObject.Properties['x']` is "Cannot index into a null array." under StrictMode 1.0
+        # (the row scope), so a VM whose properties block is null or minimal must not be indexed
+        # into. No NICs, no disks, no image reference, no instanceView, no tags.
+        $Fixture = Get-GoldenFixture -Category 'Compute'
+        $Vm = @($Fixture.collectors.VirtualMachine.resources | Where-Object { $_.TYPE -eq 'microsoft.compute/virtualmachines' } | Select-Object -First 1)[0]
+        $SparseProperties = if ($HasProperties) { [pscustomobject]@{ hardwareProfile = [pscustomobject]@{ vmSize = 'Standard_B1s' } } } else { $null }
+        $Sparse = [pscustomobject]@{
+            id             = '/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-sparse/providers/Microsoft.Compute/virtualMachines/vm-sparse'
+            NAME           = 'vm-sparse'
+            TYPE           = 'microsoft.compute/virtualmachines'
+            LOCATION       = 'eastus'
+            RESOURCEGROUP  = 'rg-sparse'
+            subscriptionId = $Vm.subscriptionId
+            PROPERTIES     = $SparseProperties
+        }
+        $Definition = Get-ScoutCollectorDefinition -Path (Join-Path -Path $script:RepoRoot -ChildPath 'manifests/collectors/Compute/VirtualMachine.psd1')
+        $Context = Get-GoldenVerificationContext -Category 'Compute' -Name 'VirtualMachine'
+        $Context.Resources = @($Sparse)
+
+        $Rows = @(Invoke-ScoutDeclarativeCollector -Definition $Definition -Context $Context)
+        $Rows.Count | Should -Be 1
+        $Rows[0]['VM Name'] | Should -Be 'vm-sparse'
+        $Rows[0]['Hybrid Benefit'] | Should -Be 'None'
+        $Rows[0]['Creation Time'] | Should -Be ''
+    }
+
+    It 'logs the failing resource and row-script line, and keeps the original failure message (#117)' -Tag 'Runtime' {
+        # A global stub, restored in finally: it must not outlive this test, or every later test
+        # file that logs would call it.
+        $global:ScoutTestLoggedRowFailures = [System.Collections.Generic.List[string]]::new()
+        $previousLog = Get-Item -Path 'Function:\Write-AZSCLog' -ErrorAction SilentlyContinue
+        $previousLogBody = if ($previousLog) { $previousLog.ScriptBlock } else { $null }
+        function global:Write-AZSCLog { param([string]$Level, [string]$Message) $global:ScoutTestLoggedRowFailures.Add("$Level|$Message") }
+        try {
+            $Definition = Get-ScoutCollectorDefinition -Path (Join-Path -Path $script:RepoRoot -ChildPath 'manifests/collectors/Compute/VirtualMachine.psd1')
+            $Definition.Preamble = "`$__scoutNothing = `$null`n`$__scoutFirst = `$__scoutNothing[0]`n" + $Definition.Preamble
+            $Context = Get-GoldenVerificationContext -Category 'Compute' -Name 'VirtualMachine'
+            $FirstVm = @($Context.Resources | Where-Object { $_.TYPE -eq 'microsoft.compute/virtualmachines' })[0]
+
+            { Invoke-ScoutDeclarativeCollector -Definition $Definition -Context $Context } |
+                Should -Throw -ExpectedMessage 'Cannot index into a null array.'
+
+            $Logged = @($global:ScoutTestLoggedRowFailures | Where-Object { $_ -like 'WARN|Collector VirtualMachine failed on resource*' })
+            $Logged.Count | Should -Be 1
+            $Logged[0] | Should -BeLike "*'$($FirstVm.id)'*"
+            $Logged[0] | Should -BeLike '*row script line *: $__scoutFirst = $__scoutNothing`[0`]*'
+        }
+        finally {
+            Remove-Item -Path 'Function:\Write-AZSCLog' -ErrorAction SilentlyContinue
+            if ($previousLogBody) { Set-Item -Path 'Function:\global:Write-AZSCLog' -Value $previousLogBody }
+            Remove-Variable -Name ScoutTestLoggedRowFailures -Scope Global -ErrorAction SilentlyContinue
+        }
+    }
 }
 
 Describe 'Golden processing proof - <Category>/<Name>' -ForEach $GoldenCollectors {

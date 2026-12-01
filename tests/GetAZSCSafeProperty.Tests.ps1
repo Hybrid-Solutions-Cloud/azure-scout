@@ -60,6 +60,19 @@ Describe 'Get-AZSCSafeProperty' {
         Get-AZSCSafeProperty -InputObject $obj -Path 'a.b' | Should -Be 'from-hashtable'
     }
 
+    It 'reads through a generic Dictionary, whose IDictionary.Contains is explicit (#117)' {
+        # A Defender alert's ExtendedProperties is a Dictionary[string,string]. Calling .Contains on
+        # it directly finds no overload and threw, which skipped the whole DefenderAlerts collector.
+        Set-StrictMode -Version Latest
+        $extended = [System.Collections.Generic.Dictionary[string, string]]::new()
+        $extended['Tactics'] = 'Execution'
+        $alert = [pscustomobject]@{ ExtendedProperties = $extended }
+        Get-AZSCSafeProperty -InputObject $alert -Path 'ExtendedProperties.Tactics' | Should -Be 'Execution'
+        Get-AZSCSafeProperty -InputObject $alert -Path 'ExtendedProperties.Missing' | Should -BeNullOrEmpty
+        $alerts = @($alert, [pscustomobject]@{ ExtendedProperties = $extended })
+        @(Get-AZSCSafeProperty -InputObject $alerts -Path 'ExtendedProperties.Tactics' -Enumerate) | Should -Be @('Execution', 'Execution')
+    }
+
     It 'preserves an explicit $false rather than treating it as absent' {
         Set-StrictMode -Version Latest
         $obj = [pscustomobject]@{ a = $false }

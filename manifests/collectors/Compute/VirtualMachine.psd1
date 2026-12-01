@@ -56,7 +56,7 @@ $ResUCount = 1
                     # just $null -- a plain member read throws under StrictMode when the
                     # NoteProperty genuinely does not exist (AB#5667). PSObject.Properties[...]
                     # is a safe existence check either way.
-                    $timecreated = if ($data.PSObject.Properties['timeCreated']) { $data.timeCreated } else { $null }
+                    $timecreated = Get-AZSCSafeProperty -InputObject $data -Path 'timeCreated'
                     $timecreated = if ($timecreated) { ([datetime]$timecreated).ToString("yyyy-MM-dd HH:mm") } else { '' }
                     $dataSize = ''
                     $StorAcc = ''
@@ -153,7 +153,7 @@ $ResUCount = 1
                     # licenseType is only present at all when Hybrid Benefit is configured -- most
                     # VMs never set it, so a plain $data.licenseType read throws under StrictMode
                     # on the common case, not the exception (AB#5667).
-                    $LicenseType = if ($data.PSObject.Properties['licenseType']) { $data.licenseType } else { $null }
+                    $LicenseType = Get-AZSCSafeProperty -InputObject $data -Path 'licenseType'
                     $Lic = switch ($LicenseType) {
                         'Windows_Server' { 'Azure Hybrid Benefit for Windows' }
                         'Windows_Client' { 'Windows client with multi-tenant hosting' }
