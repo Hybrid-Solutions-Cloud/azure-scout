@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.18.22] - 2026-11-30 - large tenants: faster scans, nothing silently lost, and a progress line that says what is happening
+
 ### Changed
 
 - **Progress shows what the run is doing (#110).** The top-level progress line sat at 4% for the whole
@@ -21,6 +23,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Completeness: every dataset says whether all of its reads answered (#104).** Governance, PIM, per-resource ARM
+  sweeps, diagnostic coverage, per-subscription REST reads and typed Resource Graph queries record `...Complete` /
+  `...Available` with a `...Reason`; rules declare `completeGate`, so a Pass or Fail that partial data could overturn reads
+  Not assessed with the reason, and partial datasets get a Partial collection-health row. Drift history in combined
+  runs now compares runs.
 - **Storage child sweep stalled on unresponsive accounts (#107).** Blob containers, file shares, queues and
   tables were read one storage account at a time, so an account whose control-plane list hung held the whole
   sweep for a full HTTP timeout (about five minutes with Az's own retries), once per dataset. The four lists
