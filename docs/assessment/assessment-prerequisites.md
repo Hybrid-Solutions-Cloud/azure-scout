@@ -47,13 +47,13 @@ dependencies; install those only when you enable the corresponding feature.
 | `ImportExcel` | Package dependency retained for the held Excel renderer and legacy workbook tests | No live output format | Yes |
 | `AzAPICall` | Dependency of the third-party Azure Governance Visualizer | Assessments whose `Ingest` includes `AzGovViz` | No — `Import-AzGovViz.ps1` installs it itself at first use (`Install-Module AzAPICall -Scope CurrentUser -Force`) if not already present |
 
-::: info `Az.Security` is documented, not yet wired up
-`pmo/plans/master-plan.md` §10 and `src/README.md` list `Az.Security` as a
-dependency, but no current assessment code calls an `Az.Security` cmdlet —
-`Security`-category rules read `collect.security.defenderPlans`, which the
-Collect layer (`Invoke-Collect.ps1`) currently always returns empty (`@()`).
-Installing it does no harm, but it is not load-bearing for any assessment
-today.
+::: info `Az.Security`, `Az.PolicyInsights` and `Az.Monitor` are optional
+The subscription security and policy sweep uses their cmdlets when they are installed
+(Defender plans, secure score and controls, regulatory compliance, alerts, policy states and
+subscription diagnostic settings). When one is missing, the run warns once and reads the same data
+through ARM REST (`Invoke-AzRestMethod`, from `Az.Accounts`), so the `Security`-category rules still
+receive it. Installing them is recommended only because the faster parallel prefetch uses the
+native cmdlets.
 :::
 
 ## Held PowerPoint renderer — .NET SDK, not Python

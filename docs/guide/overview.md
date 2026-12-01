@@ -19,11 +19,17 @@ Invoke-AzureScout -NoWizard                    # inventory, default settings
 Invoke-AzureScout -Assessment 'CAF: Azure Landing Zone'      # CAF/WAF assessment
 ```
 
-AzureScout includes its own live spinner, progress bar, phase display, and elapsed clock. The timer
-keeps moving during blocked Azure calls without installing a separate renderer module. Runs in CI,
-redirected hosts, and runs started with `-NoProgress` use the log-friendly fallback. The rich
-display uses high-contrast foreground labels and no colored text backgrounds so phase names remain
-readable in light and dark terminal themes.
+While it runs, AzureScout keeps one progress line up to date with what it is doing, for example:
+
+```
+42% · step 4/7 operational enrichment — NetworkInterface.EffectiveRouteTable — 1,830 of 3,600 requests · 2h41m elapsed
+```
+
+It shows the collection step (seven in all), a done/total count inside the long steps, and the
+elapsed time. The percentage never goes backwards and follows where the time goes: collection is
+4-70%, processing and the report 70-95%. Each step change is also written to `scout-run.log` as a
+`Progress: ...` line. The line uses PowerShell's standard progress display; runs in CI, redirected
+hosts, and runs started with `-NoProgress` write the same text as log lines instead.
 
 ## Just run it
 

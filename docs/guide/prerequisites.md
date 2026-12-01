@@ -66,6 +66,14 @@ it explicitly with the commands below and import the module again.
 | `ImportExcel` | Package dependency retained for held legacy Excel compatibility/tests | Declared by the module; no live output emits Excel |
 | `Az.Storage` | Upload report to Azure Storage account | Optional (only with `-StorageAccount`) |
 | `Az.CostManagement` | Cost data extraction | Optional (only with `-IncludeCosts`) |
+| `Az.Security` | Defender plans, secure score and controls, regulatory compliance, alerts (`-SecurityCenter`) | Optional — without it the same data is read through ARM REST |
+| `Az.PolicyInsights` | Policy compliance states per subscription | Optional — without it the same data is read through ARM REST |
+| `Az.Monitor` | Subscription-level diagnostic settings | Optional — without it the same data is read through ARM REST |
+
+When `Az.Security`, `Az.PolicyInsights` or `Az.Monitor` is not installed, the run says so **once**
+(naming the module and the datasets it affects) and reads the same data read-only through
+`Invoke-AzRestMethod`, which `Az.Accounts` provides. Nothing is lost; installing the modules only
+lets the faster eight-at-a-time prefetch use the native cmdlets.
 
 ## Manual Installation
 
