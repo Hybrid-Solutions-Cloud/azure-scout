@@ -256,8 +256,12 @@ Describe 'Golden collector proof - coverage and independence' {
     }
 
     It 'logs the failing resource and row-script line, and keeps the original failure message (#117)' -Tag 'Runtime' {
-        $script:LoggedRowFailures = [System.Collections.Generic.List[string]]::new()
-        function global:Write-AZSCLog { param([string]$Level, [string]$Message) $script:LoggedRowFailures.Add("$Level|$Message") }
+        # A global stub, restored in finally: it must not outlive this test, or every later test
+        # file that logs would call it.
+        $global:ScoutTestLoggedRowFailures = [System.Collections.Generic.List[string]]::new()
+        $previousLog = Get-Item -Path 'Function:\Write-AZSCLog' -ErrorAction SilentlyContinue
+        $previousLogBody = if ($previousLog) { $previousLog.ScriptBlock } else { $null }
+        function global:Write-AZSCLog { param([string]$Level, [string]$Message) $global:ScoutTestLoggedRowFailures.Add("$Level|$Message") }
         try {
             $Definition = Get-ScoutCollectorDefinition -Path (Join-Path -Path $script:RepoRoot -ChildPath 'manifests/collectors/Compute/VirtualMachine.psd1')
             $Definition.Preamble = "`$__scoutNothing = `$null`n`$__scoutFirst = `$__scoutNothing[0]`n" + $Definition.Preamble
@@ -267,13 +271,15 @@ Describe 'Golden collector proof - coverage and independence' {
             { Invoke-ScoutDeclarativeCollector -Definition $Definition -Context $Context } |
                 Should -Throw -ExpectedMessage 'Cannot index into a null array.'
 
-            $Logged = @($script:LoggedRowFailures | Where-Object { $_ -like 'WARN|Collector VirtualMachine failed on resource*' })
+            $Logged = @($global:ScoutTestLoggedRowFailures | Where-Object { $_ -like 'WARN|Collector VirtualMachine failed on resource*' })
             $Logged.Count | Should -Be 1
             $Logged[0] | Should -BeLike "*'$($FirstVm.id)'*"
             $Logged[0] | Should -BeLike '*row script line *: $__scoutFirst = $__scoutNothing`[0`]*'
         }
         finally {
-            Remove-Item -Path 'function:global:Write-AZSCLog' -ErrorAction SilentlyContinue
+            Remove-Item -Path 'Function:\Write-AZSCLog' -ErrorAction SilentlyContinue
+            if ($previousLogBody) { Set-Item -Path 'Function:\global:Write-AZSCLog' -Value $previousLogBody }
+            Remove-Variable -Name ScoutTestLoggedRowFailures -Scope Global -ErrorAction SilentlyContinue
         }
     }
 }

@@ -41,11 +41,15 @@ All collector definitions, source retirement, strict runtime contracts, and repo
 complete. The remaining release steps are package validation, broad test-suite completion, tag, and
 publication. Historical v2 entries below are retained as release history rather than current status.
 
-## Current Release — v3.18.25 — collectors look rows up by id instead of searching everything
+## Current Release — v3.18.26 — Defender alerts keep their sheet, Arc operational data without full scans, a failing collector row names itself
+
+Defender alerts keep their sheet: `Get-AZSCSafeProperty` and `Get-AZSCCollectedValue` call `IDictionary.Contains` through the interface, so a Defender alert's `ExtendedProperties` (a generic Dictionary) no longer throws. `Hybrid/ArcServerOperationalData`, which took 28 minutes on 2,383 machines, reads its extensions, Advisor recommendations and backup items from the type index instead of three full scans per machine. When a collector fails on a row, a WARN line names the resource id and the row-script line and statement. The assessment's report-inventory merge and `collect.json` write are timed and logged (#117).
+
+## Previous Release — v3.18.25 — collectors look rows up by id instead of searching everything
 
 Collectors look rows up by id instead of searching everything. Twenty-one collectors found a related row by testing every resource in the run once per row; on a 90-subscription tenant with 281,529 rows Compute/VirtualMachine alone took 45 minutes. They now answer each lookup from an index built once, with the same rows in the same order (every collectors golden output unchanged). The supplemental jobs after collection (diagram, Security Center, policy, Advisor, subscriptions) now log their rows and elapsed time and show on the progress line. See #110.
 
-## Previous Release — v3.18.24 — the discovery index on large tenants, clearer run messages, and deleted resources are not failures
+## Earlier Release — v3.18.24 — the discovery index on large tenants, clearer run messages, and deleted resources are not failures
 
 The discovery index on large tenants, clearer run messages, and deleted resources are not failures. The relationship map built after collection searched every property of every resource with one PowerShell call per node, about 100 of 281,529 rows a minute on a 90-subscription tenant; it now runs compiled with identical output (23-38x faster). Its console line read `Running API Inventory at: <subscription>`, which looked as if discovery was starting again; it now reads `Reading subscription details (i of N: health events, identities, Advisor score, reservations, policy compliance): <subscription>` and moves the run progress line. The step reads per-subscription data Resource Graph does not hold and does not repeat discovery or the governance step. The extraction summary no longer reports every collection-health note as an unavailable dataset (9,195 on a 90-subscription run, 86% of them not applicable): it now splits them into not read, partly read and not applicable. A resource deleted between discovery and its detail read is recorded as not assessed, deleted after discovery, instead of a failure (over 300 on that run). See #110.
 

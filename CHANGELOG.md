@@ -29,6 +29,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The contained-collector warning and its wording are unchanged. On the 89-subscription 3.18.25 run,
   `Compute/VirtualMachine` failed with `Cannot index into a null array` and nothing said which VM or where.
   The next run will say both.
+- **The assessment's report-inventory merge and `collect.json` write are timed and logged (#117).** On that run
+  nothing was logged after 11:01 for three hours, and no report was written. The run had merged about 457,000
+  cached rows into the assessment input and serialized them to `collect.json` with no log line, so it looked
+  stuck after "Extraction finished". Each step now logs when it starts and finishes, with elapsed time.
 
 ## [3.18.25] - 2026-12-01 - collectors look rows up by id instead of searching everything
 
