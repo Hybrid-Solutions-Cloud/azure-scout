@@ -211,6 +211,9 @@ function Get-ScoutOperationalCollectorEnrichment {
         }
     }
 
+    # The run's top progress line (Write-ScoutProgress.ps1); absent when this file is loaded on its own.
+    $RunProgressCommand = Get-Command Update-ScoutRunProgressCount -ErrorAction SilentlyContinue
+
     function Start-ScoutOperationalRequest {
         param([Parameter(Mandatory)][string]$Dataset, [switch]$Dynamic)
         if ($Dynamic.IsPresent) { $ProgressState.Planned++ }
@@ -242,6 +245,9 @@ function Get-ScoutOperationalCollectorEnrichment {
         else {
             Write-Progress -Id 3 -ParentId 2 -Activity 'Operational enrichment' `
                 -Status $progressStatus -PercentComplete $percent
+        }
+        if ($null -ne $RunProgressCommand) {
+            Update-ScoutRunProgressCount -Done $ProgressState.Completed -Total $ProgressState.Planned -What $Dataset
         }
         Write-ScoutOperationalDetail -Level VERBOSE -Message (
             'Operational request finished: dataset={0}; status={1}; attempts={2}; elapsed={3}; completed={4}; planned={5}; unavailable={6}' -f
@@ -664,7 +670,12 @@ function Get-ScoutOperationalCollectorEnrichment {
                     }
                 }
                 if ($null -ne $outcome) { $outcome }
-            } | ForEach-Object { $results[[string]$_.Key] = $_ }
+            } | ForEach-Object {
+                $results[[string]$_.Key] = $_
+                if ($null -ne $RunProgressCommand) {
+                    Update-ScoutRunProgressCount -Done $results.Count -Total $work.Count -Unit 'answered' -What 'fetching VM, Arc and NIC details 8 at a time'
+                }
+            }
         }
         catch {
             Write-ScoutOperationalDetail -Level VERBOSE -Message "Operational parallel requests unavailable: $($_.Exception.Message)"

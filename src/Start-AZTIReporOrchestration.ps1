@@ -59,7 +59,7 @@ Function Start-AZSCReporOrchestration {
     Set-StrictMode -Off
 
 
-    Write-Progress -activity 'Azure Inventory' -Status "65% Complete." -PercentComplete 65 -CurrentOperation "Starting the Report Phase.."
+    if (Get-Command Write-ScoutRunProgress -ErrorAction SilentlyContinue) { Write-ScoutRunProgress -Percent 88 -Stage "Starting the Report Phase" } else { Write-Progress -activity 'Azure Inventory' -Status "88% Complete." -PercentComplete 88 -CurrentOperation "Starting the Report Phase.." }
 
     <############################################################## REPORT CREATION ###################################################################>
     try {

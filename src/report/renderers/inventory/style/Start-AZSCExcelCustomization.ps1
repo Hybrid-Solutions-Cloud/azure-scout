@@ -48,7 +48,7 @@ function Start-AZSCExcelCustomization {
     Set-StrictMode -Off
 
 
-    Write-Progress -activity 'Azure Inventory' -Status "85% Complete." -PercentComplete 85 -CurrentOperation "Starting Excel Customization.."
+    if (Get-Command Write-ScoutRunProgress -ErrorAction SilentlyContinue) { Write-ScoutRunProgress -Percent 94 -Stage "Starting Excel Customization" } else { Write-Progress -activity 'Azure Inventory' -Status "94% Complete." -PercentComplete 94 -CurrentOperation "Starting Excel Customization.." }
 
     Write-Debug ((get-date -Format 'yyyy-MM-dd_HH_mm_ss')+' - '+'Starting Excel Charts Customization.')
 

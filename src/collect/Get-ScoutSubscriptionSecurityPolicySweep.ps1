@@ -887,8 +887,13 @@ function Get-ScoutSubscriptionSecurityPolicySweep {
         $prefetchedAssessments = Get-ScoutDefenderAssessmentPrefetch -SubscriptionIds $prefetchIds -TenantId $prefetchTenantId
     }
 
+    $sweepCanReport = $null -ne (Get-Command Update-ScoutRunProgressCount -ErrorAction SilentlyContinue)
+    $sweepTotal = @($Subscriptions).Count
+    $sweepDone = 0
     $results = try {
         foreach ($subscription in $Subscriptions) {
+            if ($sweepCanReport) { Update-ScoutRunProgressCount -Done $sweepDone -Total $sweepTotal -Unit 'subscriptions' }
+            $sweepDone++
             $idProperty = $subscription.PSObject.Properties['id']
             if ($null -eq $idProperty -or [string]::IsNullOrWhiteSpace([string] $idProperty.Value)) {
                 Write-Warning 'Get-ScoutSubscriptionSecurityPolicySweep: skipping a subscription object without an id.'

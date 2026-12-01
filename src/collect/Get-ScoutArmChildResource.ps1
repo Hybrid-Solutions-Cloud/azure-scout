@@ -2102,10 +2102,17 @@ function Get-ScoutArmChildResource {
         )
         $ErrorActionPreference = 'SilentlyContinue'
         $FetchChildText = $FetchChildBlock.ToString()
+        # Results stream back as each request finishes, so the run's progress line can count them.
+        $CanReport = $null -ne (Get-Command Update-ScoutRunProgressCount -ErrorAction SilentlyContinue)
+        $FetchedCount = 0
         $Fetched = @($Requests | ForEach-Object -ThrottleLimit $ThrottleLimit -Parallel {
                 & ([scriptblock]::Create($using:FetchChildText)) -Path $_.Path -DatasetName $_.Dataset -Mode 'Direct' `
                     -ManagementHost $using:ManagementHost -Authorization $using:Authorization -Index $_.Index
-            } -ErrorVariable ParallelErrors)
+            } -ErrorVariable ParallelErrors | ForEach-Object {
+                $FetchedCount++
+                if ($CanReport) { Update-ScoutRunProgressCount -Done $FetchedCount -Total $Requests.Count -Unit 'per-resource reads' }
+                $_
+            })
         foreach ($ParallelError in @($ParallelErrors)) {
             Write-Verbose "Get-ScoutArmChildResource: a parallel request did not return a result and will be fetched sequentially: $($ParallelError.Exception.GetType().Name)"
         }
@@ -2182,7 +2189,11 @@ function Get-ScoutArmChildResource {
         }
     }
 
+    $CanReportDataset = $null -ne (Get-Command Write-ScoutRunProgress -ErrorAction SilentlyContinue)
+    $DatasetPosition = 0
     foreach ($DatasetName in $Selected) {
+        $DatasetPosition++
+        if ($CanReportDataset) { Write-ScoutRunProgress -Detail ('{0} ({1} of {2} datasets)' -f $DatasetName, $DatasetPosition, @($Selected).Count) }
         switch ($DatasetName) {
             'MLComputes' {
                 foreach ($Parent in $MachineLearningParents) {
@@ -2379,6 +2390,8 @@ function Get-ScoutArmChildResource {
                             })
                         if ($IngestionRequests.Count -ge 2) {
                             $IngestionBody = @{ query = $IngestionQuery; timespan = 'P30D' } | ConvertTo-Json -Compress
+                            $IngestionDone = 0
+                            $IngestionCanReport = Get-Command Update-ScoutRunProgressCount -ErrorAction SilentlyContinue
                             try {
                                 $IngestionResults = @($IngestionRequests | ForEach-Object -ThrottleLimit $ThrottleLimit -Parallel {
                                         $request = $_
@@ -2392,6 +2405,10 @@ function Get-ScoutArmChildResource {
                                             $detail = if ($_.ErrorDetails -and $_.ErrorDetails.Message) { " $($_.ErrorDetails.Message)" } else { '' }
                                             [pscustomobject]@{ Index = $request.Index; Response = $null; Error = ([string]$_.Exception.Message + $detail); StartedAt = $started }
                                         }
+                                    } | ForEach-Object {
+                                        $IngestionDone++
+                                        if ($null -ne $IngestionCanReport) { Update-ScoutRunProgressCount -Done $IngestionDone -Total $IngestionRequests.Count -Unit 'workspaces' -What 'Sentinel ingestion queries' }
+                                        $_
                                     })
                                 foreach ($IngestionResult in $IngestionResults) {
                                     if ($null -ne $IngestionResult -and $IngestionResult.PSObject.Properties['Index']) { $IngestionPrefetch[[int]$IngestionResult.Index] = $IngestionResult }

@@ -529,3 +529,129 @@ function Write-ScoutProgress {
         }
     }
 }
+
+# --- Run-level progress: one informative top line ---------------------------------------------------
+#
+# The top-level 'Azure Inventory' record used to sit at a fixed 4% for the whole extraction (90+ minutes
+# on a large tenant) and jump to 10% at the end, while the subphase detail lived on child records that
+# PowerShell 7's default Minimal progress view does not show. These helpers put the detail on the line the
+# operator sees: the step, a done/total count inside it, and the elapsed time, e.g.
+#
+#   42% · step 4/7 operational enrichment — 1,830 of 3,600 requests · 2h41m elapsed
+#
+# The percentage never goes backwards, writes are throttled to one a second (thousands of requests report
+# here), and every step change is written to the run log so the file shows the same story.
+
+$script:ScoutRunProgress = @{
+    Started     = $null
+    Percent     = 0
+    Stage       = ''
+    StageIndex  = 0
+    StageCount  = 0
+    From        = 0
+    To          = 0
+    LastWrite   = [datetime]::MinValue
+}
+
+function Format-ScoutRunElapsed {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Mandatory)] [timespan] $Elapsed)
+    if ($Elapsed.TotalHours -ge 1) { return '{0}h{1:00}m' -f [int][Math]::Floor($Elapsed.TotalHours), $Elapsed.Minutes }
+    if ($Elapsed.TotalMinutes -ge 1) { return '{0}m{1:00}s' -f [int][Math]::Floor($Elapsed.TotalMinutes), $Elapsed.Seconds }
+    return '{0}s' -f [int][Math]::Floor($Elapsed.TotalSeconds)
+}
+
+function Write-ScoutRunProgress {
+    <#
+    .SYNOPSIS
+        Write the run's top-level progress line: percent, step and detail, elapsed time.
+    .PARAMETER Percent
+        Overall percent (0-100). Lower than the last value written is ignored (never moves back);
+        -1 keeps the current value.
+    .PARAMETER Stage
+        Short name of what the run is doing. A change of stage is always written and logged.
+    .PARAMETER Detail
+        What is happening inside the stage (counts, the dataset being read).
+    #>
+    [CmdletBinding()]
+    param(
+        [int] $Percent = -1,
+        [string] $Stage,
+        [string] $Detail,
+        [switch] $Force
+    )
+    $state = $script:ScoutRunProgress
+    $now = [datetime]::UtcNow
+    if ($null -eq $state.Started) { $state.Started = $now }
+    $stageChanged = -not [string]::IsNullOrWhiteSpace($Stage) -and $Stage -ne $state.Stage
+    if ($stageChanged) { $state.Stage = $Stage }
+    if ($Percent -ge 0) { $state.Percent = [Math]::Max([int]$state.Percent, [Math]::Min(99, $Percent)) }
+    if (-not $stageChanged -and -not $Force -and ($now - $state.LastWrite).TotalSeconds -lt 1) { return }
+    $state.LastWrite = $now
+
+    $elapsed = Format-ScoutRunElapsed -Elapsed ($now - $state.Started)
+    $text = '{0}% · {1}' -f $state.Percent, $state.Stage
+    if (-not [string]::IsNullOrWhiteSpace($Detail)) { $text += " — $Detail" }
+    $text += " · $elapsed elapsed"
+    Write-ScoutProgress -Activity 'Azure Inventory' -Status $text -PercentComplete $state.Percent
+    if ($stageChanged -and (Get-Command -Name 'Write-AZSCLog' -ErrorAction SilentlyContinue)) {
+        Write-AZSCLog -Level 'INFO' -Message "Progress: $text"
+    }
+}
+
+function Set-ScoutRunProgressStage {
+    <#
+    .SYNOPSIS
+        Enter a step that owns the overall range From..To; Update-ScoutRunProgressCount moves within it.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)] [string] $Name,
+        [Parameter(Mandatory)] [ValidateRange(0, 100)] [int] $From,
+        [Parameter(Mandatory)] [ValidateRange(0, 100)] [int] $To,
+        [int] $Index = 0,
+        [int] $Count = 0,
+        [string] $Detail = 'starting'
+    )
+    $state = $script:ScoutRunProgress
+    $state.From = $From; $state.To = [Math]::Max($From, $To)
+    $state.StageIndex = $Index; $state.StageCount = $Count
+    $label = if ($Index -gt 0 -and $Count -gt 0) { "step $Index/$Count $Name" } else { $Name }
+    Write-ScoutRunProgress -Percent $From -Stage $label -Detail $Detail
+}
+
+function Update-ScoutRunProgressCount {
+    <#
+    .SYNOPSIS
+        Report Done of Total inside the current step; the overall percent moves across its range.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)] [int] $Done,
+        [Parameter(Mandatory)] [int] $Total,
+        [string] $Unit = 'requests',
+        [string] $What
+    )
+    $state = $script:ScoutRunProgress
+    $fraction = if ($Total -gt 0) { [Math]::Min(1.0, [double]$Done / $Total) } else { 0.0 }
+    $percent = [int][Math]::Floor($state.From + ($state.To - $state.From) * $fraction)
+    $detail = '{0:N0} of {1:N0} {2}' -f $Done, $Total, $Unit
+    if (-not [string]::IsNullOrWhiteSpace($What)) { $detail = "$What — $detail" }
+    Write-ScoutRunProgress -Percent $percent -Detail $detail
+}
+
+function Reset-ScoutRunProgress {
+    <#
+    .SYNOPSIS
+        Start a new run's progress line (elapsed clock and the never-backwards percent).
+    #>
+    [CmdletBinding(SupportsShouldProcess = $false)]
+    param()
+    $script:ScoutRunProgress.Started = [datetime]::UtcNow
+    $script:ScoutRunProgress.Percent = 0
+    $script:ScoutRunProgress.Stage = ''
+    $script:ScoutRunProgress.From = 0
+    $script:ScoutRunProgress.To = 0
+    $script:ScoutRunProgress.LastWrite = [datetime]::MinValue
+}

@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Progress shows what the run is doing (#110).** The top-level progress line sat at 4% for the whole
+  extraction (hours on a large tenant) and jumped to 10% at the end, and the step detail lived on child records
+  that PowerShell 7's default progress view does not show. The top line now reads, for example,
+  `42% · step 4/7 operational enrichment — NetworkInterface.EffectiveRouteTable — 1,830 of 3,600 requests · 2h41m elapsed`:
+  the step and its place among seven, a done/total count inside the long steps (per-resource reads, Sentinel
+  ingestion queries, the per-subscription security sweep, operational enrichment), and the elapsed time. The
+  percentage never moves backwards and is re-weighted to where the time goes: extraction is 4-70% (each step a
+  share sized from a live 90-subscription run), processing and reporting 70-95%. Each step change is also written
+  to the run log as `Progress: ...`.
+
 ### Fixed
 
 - **Storage child sweep stalled on unresponsive accounts (#107).** Blob containers, file shares, queues and

@@ -260,9 +260,9 @@ function Start-AZSCExtractionOrchestration {
         if(![bool]$SkipAPIs -and $extractionPlan.IncludeApiResourceSweep)
             {
                 if (Get-Command Write-ScoutProgress -ErrorAction SilentlyContinue) {
-                    Write-ScoutProgress -Activity 'Azure Inventory' -Status '12% Complete.' -PercentComplete 12 -CurrentOperation 'Starting API extraction'
+                    Write-ScoutRunProgress -Percent 72 -Stage 'Starting API extraction'
                 }
-                else { Write-Progress -Activity 'Azure Inventory' -Status '12% Complete.' -PercentComplete 12 -CurrentOperation 'Starting API extraction' }
+                else { Write-Progress -Activity 'Azure Inventory' -Status '72% Complete.' -PercentComplete 72 -CurrentOperation 'Starting API extraction' }
                 Write-Debug ((get-date -Format 'yyyy-MM-dd_HH_mm_ss')+' - '+'Getting API Resources.')
                 # The v3 collector implementation owns the ARM REST contract directly.  Do
                 # not route this through a legacy Modules shim: src/collect is now the single
@@ -314,9 +314,9 @@ function Start-AZSCExtractionOrchestration {
                 Write-Host 'Gathering VM Extra Details: ' -NoNewline
                 Write-Host 'Quotas' -ForegroundColor Cyan
                 if (Get-Command Write-ScoutProgress -ErrorAction SilentlyContinue) {
-                    Write-ScoutProgress -Activity 'Azure Inventory' -Status '13% Complete.' -PercentComplete 13 -CurrentOperation 'Starting VM details extraction'
+                    Write-ScoutRunProgress -Percent 73 -Stage 'Starting VM details extraction'
                 }
-                else { Write-Progress -Activity 'Azure Inventory' -Status '13% Complete.' -PercentComplete 13 -CurrentOperation 'Starting VM details extraction' }
+                else { Write-Progress -Activity 'Azure Inventory' -Status '73% Complete.' -PercentComplete 73 -CurrentOperation 'Starting VM details extraction' }
 
                 $VMQuotas = Get-ScoutVmQuotas -Subscriptions $Subscriptions -Resources $Resources
 
@@ -349,9 +349,9 @@ function Start-AZSCExtractionOrchestration {
         }
         else {
             if (Get-Command Write-ScoutProgress -ErrorAction SilentlyContinue) {
-                Write-ScoutProgress -Activity 'Azure Inventory' -Status '15% Complete.' -PercentComplete 15 -CurrentOperation 'Starting Entra ID extraction'
+                Write-ScoutRunProgress -Percent 75 -Stage 'Starting Entra ID extraction'
             }
-            else { Write-Progress -Activity 'Azure Inventory' -Status '15% Complete.' -PercentComplete 15 -CurrentOperation 'Starting Entra ID extraction' }
+            else { Write-Progress -Activity 'Azure Inventory' -Status '75% Complete.' -PercentComplete 75 -CurrentOperation 'Starting Entra ID extraction' }
             Write-Debug ((Get-Date -Format 'yyyy-MM-dd_HH_mm_ss') + ' - Starting Entra ID extraction for tenant: ' + $TenantID)
 
             $EntraData = Start-AZSCEntraExtraction -TenantID $TenantID -ParallelWindows
@@ -444,9 +444,9 @@ function Start-AZSCExtractionOrchestration {
     # authorization, and an inventory run should not fail or stall on it by default.
     if ($IncludeDevOps.IsPresent -and $extractionPlan.IncludeDevOps) {
         if (Get-Command Write-ScoutProgress -ErrorAction SilentlyContinue) {
-            Write-ScoutProgress -Activity 'Azure Inventory' -Status '18% Complete.' -PercentComplete 18 -CurrentOperation 'Starting Azure DevOps extraction'
+            Write-ScoutRunProgress -Percent 77 -Stage 'Starting Azure DevOps extraction'
         }
-        else { Write-Progress -Activity 'Azure Inventory' -Status '18% Complete.' -PercentComplete 18 -CurrentOperation 'Starting Azure DevOps extraction' }
+        else { Write-Progress -Activity 'Azure Inventory' -Status '77% Complete.' -PercentComplete 77 -CurrentOperation 'Starting Azure DevOps extraction' }
         Write-Debug ((Get-Date -Format 'yyyy-MM-dd_HH_mm_ss') + ' - Starting Azure DevOps extraction.')
 
         $DevOpsData = Start-AZSCDevOpsExtraction -TenantID $TenantID -Organization $DevOpsOrganization -Pat $DevOpsPat

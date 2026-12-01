@@ -578,6 +578,19 @@ function Get-ScoutRawInventory {
         return @($affectedCollectorCache[$cacheKey])
     }
 
+    # Overall-percent range of each extraction step on the run's top progress line (see
+    # Write-ScoutRawInventoryStart). Sized from a live 90-subscription run: the per-resource reads, the
+    # security sweep and the operational enrichment were nearly all of the time.
+    $ScoutRunStepRange = [ordered]@{
+        'ARG query sweep'                        = @{ Index = 1; From = 4;  To = 8 }
+        'ARM child resource sweep'               = @{ Index = 2; From = 8;  To = 28 }
+        'subscription security and policy sweep' = @{ Index = 3; From = 28; To = 38 }
+        'operational enrichment'                 = @{ Index = 4; From = 38; To = 62 }
+        'ARM REST API sweep'                     = @{ Index = 5; From = 62; To = 66 }
+        'tenant-wide resource sweep'             = @{ Index = 6; From = 66; To = 68 }
+        'governance dataset sweep'               = @{ Index = 7; From = 68; To = 70 }
+    }
+
     function Write-ScoutRawInventoryTiming {
         param(
             [Parameter(Mandatory)] [string] $Name,
@@ -606,6 +619,10 @@ function Get-ScoutRawInventory {
         }
         $progressStatus = '{0} {1}; {2} row(s); elapsed {3}' -f
             $Name, $Status.ToLowerInvariant(), $Rows, $Timer.Elapsed.ToString('hh\:mm\:ss')
+        if ($ScoutRunStepRange.Contains($Name) -and (Get-Command Write-ScoutRunProgress -ErrorAction SilentlyContinue)) {
+            Write-ScoutRunProgress -Percent $ScoutRunStepRange[$Name].To -Force `
+                -Detail ('{0} after {1}; {2:N0} row(s)' -f $Status.ToLowerInvariant(), $Timer.Elapsed.ToString('hh\:mm\:ss'), $Rows)
+        }
         if (Get-Command Write-ScoutProgress -ErrorAction SilentlyContinue) {
             Write-ScoutProgress -Id 2 -ParentId 1 -Activity 'Azure Inventory extraction' `
                 -Status $progressStatus -PercentComplete $phasePercent
@@ -630,6 +647,14 @@ function Get-ScoutRawInventory {
             'tenant-wide resource sweep'               { 73 }
             'governance dataset sweep'                 { 85 }
             default                                    { 1 }
+        }
+        # The run's top line (the one PowerShell's default progress view shows) carries the step, its
+        # place among the seven, and -- through Update-ScoutRunProgressCount in the long steps -- a
+        # done/total count. Each step owns a share of the overall 4-70% sized from a live large-tenant
+        # run, where these steps took nearly all of the time.
+        if ($ScoutRunStepRange.Contains($Name) -and (Get-Command Set-ScoutRunProgressStage -ErrorAction SilentlyContinue)) {
+            $step = $ScoutRunStepRange[$Name]
+            Set-ScoutRunProgressStage -Name $Name -From $step.From -To $step.To -Index $step.Index -Count $ScoutRunStepRange.Count
         }
         if (Get-Command Write-ScoutProgress -ErrorAction SilentlyContinue) {
             Write-ScoutProgress -Id 2 -ParentId 1 -Activity 'Azure Inventory extraction' `

@@ -30,7 +30,7 @@ function Start-AZSCExtraReports {
 
     if ($null -eq $ExtraData) { $ExtraData = @{} }
 
-    Write-Progress -activity 'Azure Inventory' -Status "70% Complete." -PercentComplete 70 -CurrentOperation "Reporting Extra Resources.."
+    if (Get-Command Write-ScoutRunProgress -ErrorAction SilentlyContinue) { Write-ScoutRunProgress -Percent 91 -Stage "Reporting Extra Resources" } else { Write-Progress -activity 'Azure Inventory' -Status "91% Complete." -PercentComplete 91 -CurrentOperation "Reporting Extra Resources.." }
 
     <################################################ QUOTAS #######################################################>
 
@@ -114,7 +114,7 @@ function Start-AZSCExtraReports {
 
     Write-Progress -activity 'Azure Resource Inventory Subscriptions' -Status "100% Complete." -Completed
 
-    Write-Progress -activity 'Azure Inventory' -Status "80% Complete." -PercentComplete 80 -CurrentOperation "Completed Extra Resources Reporting.."
+    if (Get-Command Write-ScoutRunProgress -ErrorAction SilentlyContinue) { Write-ScoutRunProgress -Percent 93 -Stage "Completed Extra Resources Reporting" } else { Write-Progress -activity 'Azure Inventory' -Status "93% Complete." -PercentComplete 93 -CurrentOperation "Completed Extra Resources Reporting.." }
 
     <################################################ PHASE 10 — SPECIALIZED TABS #######################################################>
 
