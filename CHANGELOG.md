@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.18.23] - 2026-11-30 - a permission you do not hold is not a failure, and unread data never reads as good news
+
 ### Fixed
 
 - **A permission the identity does not hold was reported as hundreds of failures (#110).** A live run had every
@@ -18,6 +20,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Storage file-service reads on accounts with no file service.** Blob-only kinds and Premium page-blob accounts
   are no longer asked for file-service properties (each was an ERROR line in the run log), and a "not supported"
   answer the code already expects is logged at INFO.
+- **An unread operational dataset could read as good news.** The Arc server, VM operational and Arc operational
+  collectors checked only for the error marker, so a NotAssessed or NotSupported marker read as empty data: a
+  denied Arc policy read showed `Compliant`, and a machine Update Manager had not assessed showed 0 pending patches.
+  Both, and Arc CPU and cost, now show N/A.
 
 ## [3.18.22] - 2026-11-30 - large tenants: faster scans, nothing silently lost, and a progress line that says what is happening
 
