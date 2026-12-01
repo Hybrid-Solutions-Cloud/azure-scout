@@ -92,6 +92,99 @@ function Get-AZSCIdSegment {
 # or empty id is answered by the original scan, so even that edge behaves exactly as before.
 
 $script:AZSCResourceLookup = $null
+$script:AZSCResourceIndexerState = $null
+
+function Initialize-AZSCResourceIndexer {
+    <#
+    .SYNOPSIS
+        Compiles the index build (one pass over the list, three dictionaries) once per session; $false
+        when compilation is unavailable, in which case Get-AZSCResourceLookup builds it in PowerShell.
+        Same keys, same lists, same order either way. 280,000 rows took minutes as a PowerShell loop.
+    #>
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param()
+    if ($null -ne $script:AZSCResourceIndexerState) { return [bool]$script:AZSCResourceIndexerState }
+    if ('AzureScout.ResourceIndexer' -as [type]) { $script:AZSCResourceIndexerState = $true; return $true }
+    $source = @'
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Management.Automation;
+
+namespace AzureScout
+{
+    public static class ResourceIndexer
+    {
+        private static string ReadString(PSObject item, string name)
+        {
+            PSPropertyInfo property = item.Properties[name];
+            if (property == null) { return null; }
+            object value = property.Value;
+            PSObject wrapped = value as PSObject;
+            if (wrapped != null) { value = wrapped.BaseObject; }
+            return value as string;
+        }
+
+        private static void Add(Dictionary<string, List<object>> map, string key, object item)
+        {
+            List<object> list;
+            if (!map.TryGetValue(key, out list)) { list = new List<object>(); map[key] = list; }
+            list.Add(item);
+        }
+
+        // Returns the number of entries visited (nulls included), as the PowerShell builder counts them.
+        public static int Build(IEnumerable source, Dictionary<string, List<object>> byId,
+            Dictionary<string, List<object>> byType, Dictionary<string, List<object>> byTypeId)
+        {
+            int count = 0;
+            if (source == null) { return 0; }
+            foreach (object entry in source)
+            {
+                count++;
+                if (entry == null) { continue; }
+                PSObject item = PSObject.AsPSObject(entry);
+                string id = ReadString(item, "id");
+                string type = ReadString(item, "TYPE");
+                object row = entry;
+                if (!string.IsNullOrEmpty(id)) { Add(byId, id, row); }
+                if (!string.IsNullOrEmpty(type))
+                {
+                    Add(byType, type, row);
+                    if (!string.IsNullOrEmpty(id)) { Add(byTypeId, type + "|" + id, row); }
+                }
+            }
+            return count;
+        }
+    }
+}
+'@
+    try {
+        Add-Type -TypeDefinition $source -Language CSharp -ErrorAction Stop
+        $script:AZSCResourceIndexerState = $true
+    }
+    catch {
+        Write-Verbose "Initialize-AZSCResourceIndexer: compiled index build unavailable, using PowerShell: $($_.Exception.Message)"
+        $script:AZSCResourceIndexerState = $false
+    }
+    return [bool]$script:AZSCResourceIndexerState
+}
+
+function New-AZSCResourceLookupRecord {
+    <#
+    .SYNOPSIS
+        The cached index plus the rows Get-AZSCResourceLookup samples to recognise the same list again.
+    #>
+    [CmdletBinding(SupportsShouldProcess = $false)]
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'Builds an in-memory object; changes no state.')]
+    param($Source, [int] $Count, $ById, $ByType, $ByTypeId)
+
+    $first = $null; $middle = $null; $last = $null
+    if ($Source -is [System.Collections.IList] -and $Count -gt 0 -and $Source.Count -eq $Count) {
+        $first = $Source[0]; $middle = $Source[[int][Math]::Floor($Count / 2)]; $last = $Source[$Count - 1]
+    }
+    [pscustomobject]@{ Count = $Count; First = $first; Middle = $middle; Last = $last; ById = $ById; ByType = $ByType; ByTypeId = $ByTypeId }
+}
 
 function Get-AZSCResourceLookup {
     <#
@@ -101,15 +194,36 @@ function Get-AZSCResourceLookup {
     [CmdletBinding()]
     param([AllowNull()] $Resources)
 
-    $source = if ($Resources -is [psobject]) { $Resources.psobject.BaseObject } else { $Resources }
+    # Assigned inside each branch on purpose: `$source = if (...) { $Resources }` would enumerate a
+    # multi-row list into a NEW array, so the reference check below would never match and the index
+    # would be rebuilt on every lookup.
+    if ($Resources -is [psobject]) { $source = $Resources.psobject.BaseObject } else { $source = $Resources }
     $cached = $script:AZSCResourceLookup
-    if ($null -ne $cached -and [object]::ReferenceEquals($cached.Source, $source) -and $cached.Count -eq @($source).Count) {
-        return $cached
+    # A list's own Count, not @($source).Count: that copies the whole list on every lookup.
+    $sourceCount = if ($source -is [System.Collections.ICollection]) { $source.Count } elseif ($null -eq $source) { 0 } else { -1 }
+    # Is this the list the cached index was built from? Handing the list itself to a .NET method
+    # ([object]::ReferenceEquals($cached.Source, $source)) costs ~14 ms per call on a 280,000-row list,
+    # because PowerShell converts the argument. So the check is the count plus the identity of the
+    # first, middle and last rows: single objects, cheap to compare. A different list that matched all
+    # four would have to be a copy with only other rows changed; collectors never modify $Resources.
+    if ($null -ne $cached -and $sourceCount -gt 0 -and $cached.Count -eq $sourceCount -and $source -is [System.Collections.IList]) {
+        $middle = [int][Math]::Floor($sourceCount / 2)
+        if ([object]::ReferenceEquals($cached.First, $source[0]) -and
+            [object]::ReferenceEquals($cached.Middle, $source[$middle]) -and
+            [object]::ReferenceEquals($cached.Last, $source[$sourceCount - 1])) {
+            return $cached
+        }
     }
     $byId = [System.Collections.Generic.Dictionary[string, System.Collections.Generic.List[object]]]::new([System.StringComparer]::OrdinalIgnoreCase)
     $byType = [System.Collections.Generic.Dictionary[string, System.Collections.Generic.List[object]]]::new([System.StringComparer]::OrdinalIgnoreCase)
     $byTypeId = [System.Collections.Generic.Dictionary[string, System.Collections.Generic.List[object]]]::new([System.StringComparer]::OrdinalIgnoreCase)
     $count = 0
+    $enumerable = $source -as [System.Collections.IEnumerable]
+    if ($null -ne $enumerable -and $source -isnot [string] -and (Initialize-AZSCResourceIndexer)) {
+        $count = [AzureScout.ResourceIndexer]::Build($enumerable, $byId, $byType, $byTypeId)
+        $script:AZSCResourceLookup = New-AZSCResourceLookupRecord -Source $source -Count $count -ById $byId -ByType $byType -ByTypeId $byTypeId
+        return $script:AZSCResourceLookup
+    }
     foreach ($resource in @($source)) {
         $count++
         if ($null -eq $resource) { continue }
@@ -133,7 +247,7 @@ function Get-AZSCResourceLookup {
             }
         }
     }
-    $script:AZSCResourceLookup = [pscustomobject]@{ Source = $source; Count = $count; ById = $byId; ByType = $byType; ByTypeId = $byTypeId }
+    $script:AZSCResourceLookup = New-AZSCResourceLookupRecord -Source $source -Count $count -ById $byId -ByType $byType -ByTypeId $byTypeId
     return $script:AZSCResourceLookup
 }
 

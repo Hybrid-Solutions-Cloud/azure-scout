@@ -148,6 +148,45 @@ Describe 'Find-AZSCResource / Get-AZSCResourcesOfType answer exactly what the Wh
         @(Find-AZSCResource -Resources $script:Rows -Id $null | ForEach-Object n) | Should -Be @($script:Rows | Where-Object { $_.id -eq $null } | ForEach-Object n)
     }
 
+    It 'builds the index once and reuses it for every lookup on the same multi-row list' {
+        $script:AZSCResourceLookup = $null
+        $first = Get-AZSCResourceLookup -Resources $script:Rows
+        $null = Find-AZSCResource -Resources $script:Rows -Id $script:Rows[0].id
+        $null = Find-AZSCResource -Resources $script:Rows -Type 'AZSC/Operational/VirtualMachine' -Id $script:Rows[0].id
+        $null = Get-AZSCResourcesOfType -Resources $script:Rows -Type 'microsoft.compute/virtualmachines'
+        [object]::ReferenceEquals((Get-AZSCResourceLookup -Resources $script:Rows), $first) | Should -BeTrue -Because 'rebuilding per lookup would put the per-row full scan back'
+    }
+
+    It 'builds the same index compiled as in PowerShell' {
+        Initialize-AZSCResourceIndexer | Should -BeTrue
+        $render = {
+            param($Lookup)
+            foreach ($map in 'ById', 'ByType', 'ByTypeId') {
+                foreach ($key in @($Lookup.$map.Keys | Sort-Object)) { '{0}:{1}={2}' -f $map, $key, (@($Lookup.$map[$key] | ForEach-Object n) -join ',') }
+            }
+        }
+        $script:AZSCResourceLookup = $null
+        $compiled = @(& $render (Get-AZSCResourceLookup -Resources $script:Rows))
+        $saved = $script:AZSCResourceIndexerState
+        try {
+            $script:AZSCResourceIndexerState = $false
+            $script:AZSCResourceLookup = $null
+            $powerShell = @(& $render (Get-AZSCResourceLookup -Resources $script:Rows))
+        }
+        finally { $script:AZSCResourceIndexerState = $saved; $script:AZSCResourceLookup = $null }
+        ($compiled -join "`n") | Should -Be ($powerShell -join "`n")
+        $compiled.Count | Should -BeGreaterThan 3
+    }
+
+    It 'rebuilds its index for a different list of the same length' {
+        $script:AZSCResourceLookup = $null
+        $listA = @([pscustomobject]@{ id = '/subscriptions/s/a'; TYPE = 't' }, [pscustomobject]@{ id = '/subscriptions/s/b'; TYPE = 't' })
+        $listB = @([pscustomobject]@{ id = '/subscriptions/s/c'; TYPE = 't' }, [pscustomobject]@{ id = '/subscriptions/s/d'; TYPE = 't' })
+        @(Find-AZSCResource -Resources $listA -Id '/subscriptions/s/a').Count | Should -Be 1
+        @(Find-AZSCResource -Resources $listB -Id '/subscriptions/s/c').Count | Should -Be 1
+        @(Find-AZSCResource -Resources $listB -Id '/subscriptions/s/a').Count | Should -Be 0
+    }
+
     It 'rebuilds its index when the resource list is a different list' {
         Set-StrictMode -Off
         $other = @([pscustomobject]@{ id = '/subscriptions/s/x'; TYPE = 't'; n = 99 })
