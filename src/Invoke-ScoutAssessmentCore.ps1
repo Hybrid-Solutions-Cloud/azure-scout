@@ -530,9 +530,17 @@ function Invoke-ScoutAssessmentCore {
             if (-not (Get-Command Import-ScoutReportInventory -ErrorAction SilentlyContinue)) {
                 . (Join-Path $PSScriptRoot 'report/Import-ScoutReportInventory.ps1')
             }
+            # Timed and logged (#117): on an 89-subscription run this step and the collect.json write
+            # below ran for hours with no log line, and the run looked stuck after "Extraction finished".
+            $stepTimer = [System.Diagnostics.Stopwatch]::StartNew()
+            Write-ScoutAssessmentLog -Level 'VERBOSE' -Message "Assessment report-inventory merge started: cache=$ReportCachePath."
             $collect = Import-ScoutReportInventory -Collect $collect -ReportCachePath $ReportCachePath
+            Write-ScoutAssessmentLog -Level 'VERBOSE' -Message ('Assessment report-inventory merge finished: elapsed={0}' -f $stepTimer.Elapsed.ToString('dd\:hh\:mm\:ss\.fff'))
         }
+        $stepTimer = [System.Diagnostics.Stopwatch]::StartNew()
+        Write-ScoutAssessmentLog -Level 'VERBOSE' -Message "Assessment collect.json write started: path=$runPath/collect.json."
         $collect | ConvertTo-Json -Depth 100 | Out-File "$runPath/collect.json"
+        Write-ScoutAssessmentLog -Level 'VERBOSE' -Message ('Assessment collect.json write finished: elapsed={0}' -f $stepTimer.Elapsed.ToString('dd\:hh\:mm\:ss\.fff'))
     }
     $collectTimer.Stop()
     Write-ScoutAssessmentLog -Level 'VERBOSE' -Message (
