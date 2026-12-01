@@ -100,8 +100,10 @@ function Get-AZSCSafeProperty {
             if ($null -eq $Object) { return @{ Found = $false; Value = $null } }
 
             if ($Object -is [System.Collections.IDictionary]) {
-                # .Contains rather than .ContainsKey: IDictionary guarantees the former.
-                if ($Object.Contains($Name)) { return @{ Found = $true; Value = $Object[$Name] } }
+                # IDictionary.Contains, called through the interface: a generic Dictionary[K,V] (the
+                # ExtendedProperties of a Defender alert, for one) implements it explicitly, so
+                # $Object.Contains($Name) finds no overload and throws.
+                if (([System.Collections.IDictionary]$Object).Contains($Name)) { return @{ Found = $true; Value = $Object[$Name] } }
                 return @{ Found = $false; Value = $null }
             }
 
@@ -156,7 +158,7 @@ function Get-AZSCSafeProperty {
             }
 
             if ($Current -is [System.Collections.IDictionary]) {
-                if ($Current.Contains($Segment)) { $Current = $Current[$Segment] } else { return $null }
+                if (([System.Collections.IDictionary]$Current).Contains($Segment)) { $Current = $Current[$Segment] } else { return $null }
                 continue
             }
 

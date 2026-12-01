@@ -22,9 +22,9 @@ $ResUCount = 1
             $sub1 = $SUB | Where-Object { $_.Id -eq $1.subscriptionId }
             $data = $1.PROPERTIES
             $Tags = if (![string]::IsNullOrEmpty($1.tags.psobject.properties)) { $1.tags.psobject.properties } else { '0' }
-            $arcExtensions = @($Resources | Where-Object { $_.TYPE -eq 'microsoft.hybridcompute/machines/extensions' })
-            $advisorRecs = @($Resources | Where-Object { $_.TYPE -eq 'microsoft.advisor/recommendations' })
-            $backupItems = @($Resources | Where-Object { $_.TYPE -like 'microsoft.recoveryservices/vaults/backupfabrics/protectioncontainers/protecteditems' })
+            $arcExtensions = @(Get-AZSCResourcesOfType -Resources $Resources -Type 'microsoft.hybridcompute/machines/extensions')
+            $advisorRecs = @(Get-AZSCResourcesOfType -Resources $Resources -Type 'microsoft.advisor/recommendations')
+            $backupItems = @(Get-AZSCResourcesOfType -Resources $Resources -Type 'microsoft.recoveryservices/vaults/backupfabrics/protectioncontainers/protecteditems')
 
             # ---- OS Details ----
             $osName       = if ($data.osName)         { $data.osName }         else { if ($data.osSku)    { $data.osSku }    else { 'N/A' } }

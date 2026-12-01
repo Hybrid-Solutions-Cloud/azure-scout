@@ -62,6 +62,14 @@ Describe 'Get-AZSCCollectedValue' {
         @($Result).Count | Should -Be 0
     }
 
+    It 'reads a generic Dictionary element, whose IDictionary.Contains is explicit (#117)' {
+        Set-StrictMode -Version Latest
+        $Dictionary = [System.Collections.Generic.Dictionary[string, string]]::new()
+        $Dictionary['Tactics'] = 'Execution'
+        Get-AZSCCollectedValue -InputObject @($Dictionary) -Name 'Tactics' | Should -Be 'Execution'
+        @(Get-AZSCCollectedValue -InputObject @($Dictionary) -Name 'Missing').Count | Should -Be 0
+    }
+
     It 'accumulates onto an existing array without adding anything' {
         Set-StrictMode -Version Latest
         $Resources = @('existing')

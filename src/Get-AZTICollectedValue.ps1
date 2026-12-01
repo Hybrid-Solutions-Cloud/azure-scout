@@ -55,8 +55,10 @@ function Get-AZSCCollectedValue {
         if ($null -eq $Element) { continue }
 
         if ($Element -is [System.Collections.IDictionary]) {
-            # .Contains rather than .ContainsKey: IDictionary guarantees the former.
-            if ($Element.Contains($Name)) { $Element[$Name] }
+            # IDictionary.Contains, called through the interface: a generic Dictionary[K,V] (the
+            # ExtendedProperties of a Defender alert, for one) implements it explicitly, so
+            # $Element.Contains($Name) finds no overload and throws.
+            if (([System.Collections.IDictionary]$Element).Contains($Name)) { $Element[$Name] }
             continue
         }
 

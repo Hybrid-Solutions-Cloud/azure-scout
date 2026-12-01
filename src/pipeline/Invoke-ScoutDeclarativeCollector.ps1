@@ -438,12 +438,65 @@ function Invoke-ScoutDeclarativeProcessing {
             # another. Typed rather than matched on the word "InvokeWithContext", which is a
             # localisable string.
             $Inner = $_.Exception.InnerException
-            if ($Inner -is [System.Management.Automation.RuntimeException]) { throw $Inner }
+            if ($Inner -is [System.Management.Automation.RuntimeException]) {
+                Write-ScoutDeclarativeRowFailure -Definition $Definition -Resource $Resource -Exception $Inner
+                throw $Inner
+            }
+            Write-ScoutDeclarativeRowFailure -Definition $Definition -Resource $Resource -Exception $_.Exception
+            throw
+        }
+        catch {
+            Write-ScoutDeclarativeRowFailure -Definition $Definition -Resource $Resource -Exception $_.Exception
             throw
         }
     }
 
     @($Rows)
+}
+
+function Write-ScoutDeclarativeRowFailure {
+    <#
+    .SYNOPSIS
+        Logs which row and which row-script statement a declarative collector failed on (#117).
+    .DESCRIPTION
+        The contained-collector warning keeps the original message on purpose (see the catch
+        above). On its own that message -- "Cannot index into a null array" for a collector over
+        3,881 VMs -- names neither the row nor the statement, so this writes one more WARN line
+        that does. Logging only; it never throws and never changes the failure.
+    #>
+    [CmdletBinding()]
+    param($Definition, $Resource, $Exception)
+
+    try {
+        if (-not (Get-Command -Name 'Write-AZSCLog' -ErrorAction SilentlyContinue)) { return }
+
+        $RowId = $null
+        if ($Resource -is [System.Collections.IDictionary]) {
+            if (([System.Collections.IDictionary]$Resource).Contains('id')) { $RowId = [string]$Resource['id'] }
+        }
+        elseif ($null -ne $Resource -and $null -ne $Resource.PSObject.Properties['id']) {
+            $RowId = [string]$Resource.PSObject.Properties['id'].Value
+        }
+
+        $Where = 'statement unknown'
+        if ($Exception -is [System.Management.Automation.IContainsErrorRecord] -and
+            $null -ne $Exception.ErrorRecord -and $null -ne $Exception.ErrorRecord.InvocationInfo) {
+            $Info = $Exception.ErrorRecord.InvocationInfo
+            if ($Info.ScriptLineNumber -gt 0) {
+                $Where = 'row script line {0}: {1}' -f $Info.ScriptLineNumber, ([string]$Info.Line).Trim()
+            }
+        }
+
+        $Name = if ($null -ne $Definition -and $null -ne $Definition.PSObject.Properties['Path']) {
+            [System.IO.Path]::GetFileNameWithoutExtension([string]$Definition.Path)
+        } else { 'collector' }
+
+        Write-AZSCLog -Level 'WARN' -Message ("Collector {0} failed on resource '{1}' at {2}: {3}" -f
+            $Name, $RowId, $Where, $Exception.Message)
+    }
+    catch {
+        Write-Verbose "Write-ScoutDeclarativeRowFailure: could not describe the failing row: $($_.Exception.Message)"
+    }
 }
 
 function Invoke-ScoutDeclarativeReporting {

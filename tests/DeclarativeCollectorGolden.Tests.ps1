@@ -254,6 +254,28 @@ Describe 'Golden collector proof - coverage and independence' {
         $Rows = @(Invoke-ScoutDeclarativeCollector -Definition $Definition -Context $Context)
         @($Rows | Where-Object { $_['Est. Monthly Cost (USD)'] -eq 42.5 }).Count | Should -BeGreaterThan 0
     }
+
+    It 'logs the failing resource and row-script line, and keeps the original failure message (#117)' -Tag 'Runtime' {
+        $script:LoggedRowFailures = [System.Collections.Generic.List[string]]::new()
+        function global:Write-AZSCLog { param([string]$Level, [string]$Message) $script:LoggedRowFailures.Add("$Level|$Message") }
+        try {
+            $Definition = Get-ScoutCollectorDefinition -Path (Join-Path -Path $script:RepoRoot -ChildPath 'manifests/collectors/Compute/VirtualMachine.psd1')
+            $Definition.Preamble = "`$__scoutNothing = `$null`n`$__scoutFirst = `$__scoutNothing[0]`n" + $Definition.Preamble
+            $Context = Get-GoldenVerificationContext -Category 'Compute' -Name 'VirtualMachine'
+            $FirstVm = @($Context.Resources | Where-Object { $_.TYPE -eq 'microsoft.compute/virtualmachines' })[0]
+
+            { Invoke-ScoutDeclarativeCollector -Definition $Definition -Context $Context } |
+                Should -Throw -ExpectedMessage 'Cannot index into a null array.'
+
+            $Logged = @($script:LoggedRowFailures | Where-Object { $_ -like 'WARN|Collector VirtualMachine failed on resource*' })
+            $Logged.Count | Should -Be 1
+            $Logged[0] | Should -BeLike "*'$($FirstVm.id)'*"
+            $Logged[0] | Should -BeLike '*row script line *: $__scoutFirst = $__scoutNothing`[0`]*'
+        }
+        finally {
+            Remove-Item -Path 'function:global:Write-AZSCLog' -ErrorAction SilentlyContinue
+        }
+    }
 }
 
 Describe 'Golden processing proof - <Category>/<Name>' -ForEach $GoldenCollectors {

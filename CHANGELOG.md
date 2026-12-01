@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.18.26] - 2026-12-01 - Defender alerts keep their sheet, Arc operational data without full scans, a failing collector row names itself
+
+### Fixed
+
+- **Security/DefenderAlerts failed and was skipped (#117).** `Get-AZSCSafeProperty` and `Get-AZSCCollectedValue`
+  called `.Contains()` on any `IDictionary`. A generic `Dictionary[K,V]`, such as a Defender alert's
+  `ExtendedProperties`, implements `IDictionary.Contains` explicitly. PowerShell finds no overload for it, so
+  reading `ExtendedProperties.Tactics` threw `Cannot find an overload for "Contains"` and the whole Defender
+  Alerts sheet was dropped. Both helpers now call it through the interface.
+- **Hybrid/ArcServerOperationalData took 28 minutes (#117).** For every Arc machine, its per-row preamble
+  collected the machine extensions, Advisor recommendations and backup items by testing every resource in the
+  run: three scans of about 251,000 rows for each of 2,383 machines. It now reads them from the type index
+  (`Get-AZSCResourcesOfType`) that 3.18.25 added, with the same rows in the same order.
+
+### Added
+
+- **A collector row failure names the row and the statement (#117).** When a declarative collector fails on a
+  row, one more WARN line now gives the collector, the resource id, and the row-script line and statement:
+  `Collector VirtualMachine failed on resource '<id>' at row script line N: <statement>: <message>`.
+  The contained-collector warning and its wording are unchanged. On the 89-subscription 3.18.25 run,
+  `Compute/VirtualMachine` failed with `Cannot index into a null array` and nothing said which VM or where.
+  The next run will say both.
+
 ## [3.18.25] - 2026-12-01 - collectors look rows up by id instead of searching everything
 
 ### Fixed
