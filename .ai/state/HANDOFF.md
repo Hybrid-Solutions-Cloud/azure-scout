@@ -1,5 +1,22 @@
 # Handoff
 
+## Session 2026-12-01 (later) — 3.18.25 released; the 3.18.21 baseline run
+
+**3.18.25** (PR #115, `b4a4ab1b`, Gallery-verified, 627 files): 21 collectors that did
+`$Resources | Where-Object { ... $1.id ... }` per row now use `Find-AZSCResource` / `Get-AZSCResourcesOfType`
+(`src/Get-AZSCIdSegment.ps1`): index built once (compiled `AzureScout.ResourceIndexer`, PowerShell fallback),
+same rows in the same order (golden suite unchanged); the cache recognises the list by count + first/middle/last row
+identity because handing a large array to a .NET method costs ~14 ms per call. Supplemental jobs log rows/elapsed.
+Lessons: `$x = if (...) { $array }` enumerates into a NEW array; `Set-StrictMode -Off` is rejected by
+scripts/Test-StrictModeGuard.ps1 -- read optional properties via psobject instead.
+
+**The 3.18.21 baseline** (90 subscriptions, 281,529 rows; operator closed it at 11:06 during Hybrid, no report):
+collection 6h16m, VM quotas/SKU 18m, raw dump 30m, discovery index 3h22m, diagrams ~35m, supplemental jobs ~1h55m,
+Compute collectors 3h03m (VMOperationalData 2h15m, VirtualMachine 45m), then Hybrid/ArcServerOperationalData 2h+.
+Every one of those is addressed in 3.18.22-3.18.25. Next: rerun the same tenant on 3.18.25 (`Update-Module
+AzureScout` from an elevated PowerShell 7; module is in Program Files) and compare phase times from `scout-run.log`
+(`Extraction subphase`, `Supplemental job`, `Collector ...: elapsed`).
+
 ## Session 2026-12-01 — 3.18.23 and 3.18.24 released
 
 Released and Gallery-verified (fresh `Save-PSResource` download, SHA-256 of every file, 0 differences):
