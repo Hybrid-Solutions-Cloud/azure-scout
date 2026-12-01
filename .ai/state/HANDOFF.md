@@ -1,6 +1,27 @@
 # Handoff
 
-## Session 2026-11-30 (late) — 3.18.22 released; follow-up PR #112
+## Session 2026-12-01 — 3.18.23 and 3.18.24 released
+
+Released and Gallery-verified (fresh `Save-PSResource` download, SHA-256 of every file, 0 differences):
+- **3.18.23** (PR #112, `8fc6ec2a`): operational 403 = NotAssessed naming the action, one warning per dataset; no
+  file-service read on blob-only/Premium accounts; collectors show any `__AZSCStatus`/`__AZSCError` marker as N/A
+  (a denied Arc policy read showed Compliant; unassessed machines showed 0 pending patches).
+- **3.18.24** (PR #113, `ac9f7c5e`, 627 files): compiled ARM reference walker for the discovery index
+  (`src/pipeline/Initialize-ScoutArmReferenceWalker.ps1`; identical to `Get-ScoutArmReference -UsePowerShell`, held
+  by `tests/ArmReferenceWalker.Equivalence.Tests.ps1`; 23-38x faster) -- the 3.18.21 live run indexed ~100 of 281,529
+  rows a minute; operational 404 for a resource deleted after discovery is NotAssessed; the extraction summary splits
+  "Collection gaps" (not read / partly read / not applicable) instead of "Unavailable datasets"; the per-subscription
+  line reads "Reading subscription details (i of N: ...)"; docs (overview progress line, optional Az modules,
+  NIC/workspace permissions, large-tenant troubleshooting) updated and built locally (`npm ci`, `npm run docs:build`).
+Release mechanics: merge with the HCS app token (`get_auth_token` repo=azure-scout, `gh pr merge --admin
+--match-head-commit`), tag, `gh release create`, stage from the tag (allow-list: 5 root files + config, manifests, src),
+`Publish-PSResource` with `psgallery-api-key` from `kv-hcs-vault-01`.
+The operator's 3.18.21 live run (90 subscriptions, 250,586 resources) was left running at their request; collection
+took 6h16m and its discovery index was projected at ~39 more hours on the old walker. Not installed on this VM:
+`Update-Module AzureScout` needs an elevated PowerShell 7 (module is in Program Files). Next: live rerun on 3.18.24 and
+compare phase times; no open PRs from this work.
+
+## Session 2026-11-30 (late) — 3.18.22 released; follow-up PR #112 (released as 3.18.23)
 
 3.18.22 released: PR #109 merged by the HCS app (`f308d3c6`), tag `v3.18.22`, GitHub release, PowerShell Gallery
 publish; a fresh `Save-PSResource` download matched all 626 staged files (SHA-256, 0 differences). Includes #104
