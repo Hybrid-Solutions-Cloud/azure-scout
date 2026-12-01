@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [3.18.24] - 2026-11-30 - clearer run messages, and a resource deleted mid-run is not a failure
+## [3.18.24] - 2026-11-30 - the discovery index on large tenants, clearer run messages, and deleted resources are not failures
 
 ### Changed
 
@@ -25,6 +25,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The discovery index took days on a large tenant.** After collection, every resource's properties (and
+  provider-detail payload) are searched for references to other resources to build the relationship map. That
+  walk was one PowerShell function call and one Sort-Object per property node; on a 90-subscription tenant it
+  indexed about 100 of 281,529 rows a minute. It now runs compiled, visiting the same nodes in the same order
+  (23x faster on the committed fixtures, 38x on a 20,000-node payload, identical output), with the PowerShell
+  walk kept as the fallback and held to it by `tests/ArmReferenceWalker.Equivalence.Tests.ps1`.
 - **A resource deleted between discovery and its detail read counted as a failure.** On a busy tenant over 300
   provider-detail reads answered 404 ResourceNotFound for resources that no longer existed (short-lived
   Databricks public IPs and similar), each recorded as Unavailable. Operational enrichment now records them as
