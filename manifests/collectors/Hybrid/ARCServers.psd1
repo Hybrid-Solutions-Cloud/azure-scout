@@ -109,7 +109,7 @@ $ResUCount = 1
                     $policyCount    = 'N/A'
                     $policyCompliant = 'N/A'
                     $policyData = Get-AZSCSafeProperty -InputObject $OperationalData -Path 'PolicyCompliance'
-                    if ($policyData -and -not (Get-AZSCSafeProperty -InputObject $policyData -Path '__AZSCError')) {
+                    if ($policyData -and -not (Get-AZSCSafeProperty -InputObject $policyData -Path '__AZSCError') -and -not (Get-AZSCSafeProperty -InputObject $policyData -Path '__AZSCStatus')) {
                         $states      = @(Get-AZSCSafeProperty -InputObject $policyData -Path 'value')
                         $policyCount = @($states).Count
                         $nonCompliant = @($states | Where-Object {
@@ -121,7 +121,7 @@ $ResUCount = 1
                     # ── Phase 17.2.7: Performance Metrics ────────────────────────────
                     $arcAvgCpu = 'N/A'
                     $cpuData = Get-AZSCSafeProperty -InputObject $OperationalData -Path 'CpuMetrics'
-                    if ($cpuData -and -not (Get-AZSCSafeProperty -InputObject $cpuData -Path '__AZSCError')) {
+                    if ($cpuData -and -not (Get-AZSCSafeProperty -InputObject $cpuData -Path '__AZSCError') -and -not (Get-AZSCSafeProperty -InputObject $cpuData -Path '__AZSCStatus')) {
                         $metricValues = Get-AZSCSafeProperty -InputObject $cpuData -Path 'value'
                         $timeSeries = @(Get-AZSCSafeProperty -InputObject $metricValues -Path 'timeseries' -Enumerate)
                         $samples = @(Get-AZSCSafeProperty -InputObject $timeSeries -Path 'data' -Enumerate)
@@ -135,7 +135,7 @@ $ResUCount = 1
                     $esuEnabled     = if ($data.licenseprofile.esuprofile.servertype) { $true } else { $false }
                     $arcMonthlyCost = 'N/A'
                     $costData = Get-AZSCSafeProperty -InputObject $OperationalData -Path 'EstimatedCost'
-                    if ($costData -and -not (Get-AZSCSafeProperty -InputObject $costData -Path '__AZSCError')) {
+                    if ($costData -and -not (Get-AZSCSafeProperty -InputObject $costData -Path '__AZSCError') -and -not (Get-AZSCSafeProperty -InputObject $costData -Path '__AZSCStatus')) {
                         $costRows = @(Get-AZSCSafeProperty -InputObject $costData -Path 'properties.rows')
                         $rawArcCost = if ($costRows.Count -gt 0 -and @($costRows[0]).Count -gt 0) { @($costRows[0])[0] } else { $null }
                         if ($null -ne $rawArcCost) { $arcMonthlyCost = [math]::Round([double]$rawArcCost, 2) }
