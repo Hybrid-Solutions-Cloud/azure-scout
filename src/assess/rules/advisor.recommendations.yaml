@@ -124,7 +124,7 @@ rules:
     # 70 is Scout's threshold, not a Microsoft one: Advisor publishes no pass mark for its score.
     # The score rows come from microsoft.advisor/advisorscore (percentage per subscription).
     query: "$.management.advisorScores[?(@.lastRefreshedScore < 70)]"
-    assert: { type: countEquals, value: 0, gate: "$.management.advisorScores[?(@.lastRefreshedScore >= 0)]" }
+    assert: { type: countEquals, value: 0, gate: "$.management.advisorScores[?(@.lastRefreshedScore >= 0)]", completeGate: "$.management.advisorScoresComplete" }
     remediation: "ADVISOR-SC-01. The Advisor scores listed are under 70 percent. Open Advisor's score view, sort recommendations by potential score increase, and start with the largest. The 70 percent line is Scout's own; Microsoft publishes no pass mark."
     manual: false
 

@@ -129,9 +129,27 @@ Describe 'AB#6826 -- Import-ScoutCostInventory availability semantics' {
         $collect = [pscustomobject]@{ subscriptions = @([pscustomobject]@{ id = 'sub-1'; name = 'sub-one' }) }
         $result = Import-ScoutCostInventory -Collect $collect
         $result.finops.available | Should -BeTrue
+        $result.finops.complete | Should -BeTrue -Because 'every subscription answered'
         $result.finops.moduleAvailable | Should -BeTrue
         @($result.finops.costRows).Count | Should -Be 1
         $result.finops.costRows[0].Cost | Should -Be 42.5
+    }
+    It 'a mixed result is available but NOT complete: the blocked subscriptions'' cost is in neither the rows nor the anomalies (issue #104)' {
+        $script:CostQueryHandler = {
+            param($Scope)
+            if ($Scope -match 'sub-2') { throw "Forbidden: the caller does not have permission to perform action 'Microsoft.CostManagement/query/action' for subscription '$Scope'" }
+            return [pscustomobject]@{ Row = @(, @(42.5, '20260701', 'Microsoft.Compute/virtualMachines', 'rg-1', 'eastus', 'Virtual Machines', 'USD')) }
+        }
+        $collect = [pscustomobject]@{ subscriptions = @([pscustomobject]@{ id = 'sub-1'; name = 'sub-one' }, [pscustomobject]@{ id = 'sub-2'; name = 'sub-two' }) }
+        $result = Import-ScoutCostInventory -Collect $collect -WarningAction SilentlyContinue
+        $result.finops.available | Should -BeTrue -Because 'one subscription answered'
+        $result.finops.complete | Should -BeFalse
+        $result.finops.reason | Should -Match 'read for 1 of 2 subscription'
+        $result.finops.reason | Should -Not -Match 'sub-two'
+
+        $rule = New-ScoutRule -Query '$.finops.anomalies[*]' -AssertType 'countEquals' -Value 0 -Gate '$.finops.available'
+        $rule.assert.completeGate = '$.finops.complete'
+        (Invoke-Rule -Rule $rule -Collect $result -Area A -Framework F).Status | Should -Be 'NotAssessed' -Because 'no anomaly in 1 of 2 subscriptions is not "no anomaly"'
     }
     It 'unavailable (blocked) when the module resolves but every subscription errors -- never reads as zero-spend' {
         $script:CostQueryHandler = {

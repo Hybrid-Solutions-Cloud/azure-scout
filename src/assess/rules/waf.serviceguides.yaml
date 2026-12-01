@@ -234,7 +234,7 @@ rules:
     title: "WAF-SVC-APP-11. Microsoft Defender for App Service is enabled"
     severity: high
     query: "$.security.defenderPlans[?(@.name == 'AppServices' && @.properties.pricingTier != 'Standard')]"
-    assert: { type: countEquals, value: 0, gate: "$.domains.web.webApps[?(@.kind =~ /^(?!.*functionapp)/i)]" }
+    assert: { type: countEquals, value: 0, gate: "$.domains.web.webApps[?(@.kind =~ /^(?!.*functionapp)/i)]", completeGate: "$.security.defenderPlansComplete" }
     remediation: "WAF-SVC-APP-11. Defender for App Service is not on the Standard tier in the subscriptions listed. Enable it to detect threats against apps and plans."
     manual: false
   # Operational excellence: diagnostic-settings coverage of `microsoft.web/sites`
@@ -242,7 +242,7 @@ rules:
     title: "WAF-SVC-APP-12. Web apps send diagnostic logs to a destination"
     severity: medium
     query: "$.opsPosture.diagnosticCoverage[?(@.type =~ /microsoft[.]web.sites/ && @.coveragePct < 100)]"
-    assert: { type: countEquals, value: 0, gate: "$.opsPosture.diagnosticCoverage[?(@.type =~ /microsoft[.]web.sites/)]" }
+    assert: { type: countEquals, value: 0, gate: "$.opsPosture.diagnosticCoverage[?(@.type =~ /microsoft[.]web.sites/)]", completeGate: "$.opsPosture.diagnosticCoverage[?(@.type =~ /microsoft[.]web.sites/ && @.complete == true)]" }
     remediation: "WAF-SVC-APP-12. Some web apps have no diagnostic setting. Send app and platform logs to Log Analytics and keep an audit trail."
     manual: false
   # Reliability: `webAppConfig` `healthCheckPathSet` and `alwaysOn`, joined to the web apps (a function app on a Consumption plan has no Always On)
@@ -257,7 +257,7 @@ rules:
       mode: leftMatched
       leftLabel: "web app configuration"
       rightLabel: "web app"
-    assert: { type: countEquals, value: 0, gate: "$.domains.web.webAppConfigMeasured" }
+    assert: { type: countEquals, value: 0, gate: "$.domains.web.webAppConfigMeasured", completeGate: "$.domains.web.webAppConfigComplete" }
     remediation: "WAF-SVC-APP-13. The web apps listed have Always On off or no Health Check path set. Set a health check path that polls the app dependencies so unhealthy instances leave rotation, and turn Always On on (Basic tier or above) so the app is not unloaded when idle; Always On matters most where WebJobs run. Auto-heal rules are not collected, so confirm those by hand."
     manual: false
   # Security: `webAppBasicAuth` `ftpBasicAuthAllowed` and `scmBasicAuthAllowed`, `webAppConfig` `ftpsState` and `remoteDebuggingEnabled`; both datasets are read in one query and gated on the basic-authentication read
@@ -265,7 +265,7 @@ rules:
     title: "WAF-SVC-APP-14. Basic authentication, FTP and remote debugging are disabled, and secrets use Key Vault references"
     severity: high
     query: "$.domains.web['webAppBasicAuth','webAppConfig'][?(@.ftpBasicAuthAllowed == true || @.scmBasicAuthAllowed == true || @.ftpsState == 'AllAllowed' || @.remoteDebuggingEnabled == true)]"
-    assert: { type: countEquals, value: 0, gate: "$.domains.web.webAppBasicAuthMeasured" }
+    assert: { type: countEquals, value: 0, gate: "$.domains.web.webAppBasicAuthMeasured", completeGate: ["$.domains.web.webAppBasicAuthComplete", "$.domains.web.webAppConfigComplete"] }
     remediation: "WAF-SVC-APP-14. The App Service sites listed (web apps and function apps) still allow FTP or SCM basic authentication, accept plain FTP (only FTPS-only or disabled passes), or have remote debugging on. Turn basic authentication off for deployment and SCM, set FTP to FTPS only or disabled, and turn remote debugging off. A policy that could not be read is not scored. App settings are not collected, so confirm that secrets use Key Vault references by hand."
     manual: false
   # Security: no collected field
@@ -512,7 +512,7 @@ rules:
     title: "WAF-SVC-APIM-07. Microsoft Defender for APIs is enabled"
     severity: high
     query: "$.security.defenderPlans[?(@.name == 'Api' && @.properties.pricingTier != 'Standard')]"
-    assert: { type: countEquals, value: 0, gate: "$.domains.integration.apiManagement[*]" }
+    assert: { type: countEquals, value: 0, gate: "$.domains.integration.apiManagement[*]", completeGate: "$.security.defenderPlansComplete" }
     remediation: "WAF-SVC-APIM-07. Defender for APIs is not on the Standard tier in the subscriptions listed. Enable it for subscriptions that publish APIs."
     manual: false
   # Operational excellence: diagnostic-settings coverage of `microsoft.apimanagement/service`
@@ -520,7 +520,7 @@ rules:
     title: "WAF-SVC-APIM-08. Instances send resource logs to a destination"
     severity: medium
     query: "$.opsPosture.diagnosticCoverage[?(@.type =~ /microsoft[.]apimanagement/ && @.coveragePct < 100)]"
-    assert: { type: countEquals, value: 0, gate: "$.opsPosture.diagnosticCoverage[?(@.type =~ /microsoft[.]apimanagement/)]" }
+    assert: { type: countEquals, value: 0, gate: "$.opsPosture.diagnosticCoverage[?(@.type =~ /microsoft[.]apimanagement/)]", completeGate: "$.opsPosture.diagnosticCoverage[?(@.type =~ /microsoft[.]apimanagement/ && @.complete == true)]" }
     remediation: "WAF-SVC-APIM-08. Some API Management instances have no diagnostic setting. Send gateway and audit logs to Log Analytics."
     manual: false
   # Security: `legacyProtocolEnabled`, `legacyCipherEnabled` (AB#9300, depth wiring). Both read null when the service reports
@@ -541,7 +541,7 @@ rules:
     # and how many APIs have token authentication configured are read too (domains.integration.apimGlobalPolicy,
     # apimApis) and are evidence: a validate-jwt policy can sit on a single API or operation, which is not read.
     query: "$.domains.integration.apimNamedValues[?(@.inlineSecretCount > 0)]"
-    assert: { type: countEquals, value: 0, gate: ["$.domains.integration.apimNamedValuesMeasured", "$.domains.integration.apiManagement[*]"] }
+    assert: { type: countEquals, value: 0, gate: ["$.domains.integration.apimNamedValuesMeasured", "$.domains.integration.apiManagement[*]"], completeGate: "$.domains.integration.apimNamedValuesComplete" }
     remediation: "WAF-SVC-APIM-10. The API Management services listed hold secret named values inline (inlineSecretCount) instead of referencing Key Vault. Move each secret into Key Vault and make the named value a Key Vault reference. Whether APIs validate tokens (validate-jwt) is shown for the global policy and as a count of APIs with token authentication configured, but a policy on one API or operation is not read -- confirm it per API; internet-facing gateways should also sit behind a web application firewall with DDoS protection."
     manual: false
   # Reliability: no collected field
@@ -638,7 +638,7 @@ rules:
     title: "WAF-SVC-SB-09. Namespaces send security and operational logs to a destination"
     severity: medium
     query: "$.opsPosture.diagnosticCoverage[?(@.type =~ /microsoft[.]servicebus/ && @.coveragePct < 100)]"
-    assert: { type: countEquals, value: 0, gate: "$.opsPosture.diagnosticCoverage[?(@.type =~ /microsoft[.]servicebus/)]" }
+    assert: { type: countEquals, value: 0, gate: "$.opsPosture.diagnosticCoverage[?(@.type =~ /microsoft[.]servicebus/)]", completeGate: "$.opsPosture.diagnosticCoverage[?(@.type =~ /microsoft[.]servicebus/ && @.complete == true)]" }
     remediation: "WAF-SVC-SB-09. Some namespaces have no diagnostic setting. Capture authentication, authorization failures and administrative operations in Log Analytics."
     manual: false
   # Reliability: no collected field
@@ -668,7 +668,7 @@ rules:
     # serviceBusAuthorization: how many carry Manage rights besides RootManageSharedAccessKey) as evidence; which Azure
     # RBAC roles are assigned at which scope is not read here.
     query: "$.domains.integration.serviceBusNetworkRuleSets[?(@.allowsAllNetworks == true)]"
-    assert: { type: countEquals, value: 0, gate: ["$.domains.integration.serviceBusNetworkRuleSetsMeasured", "$.domains.integration.serviceBusNamespaces[*]"] }
+    assert: { type: countEquals, value: 0, gate: ["$.domains.integration.serviceBusNetworkRuleSetsMeasured", "$.domains.integration.serviceBusNamespaces[*]"], completeGate: "$.domains.integration.serviceBusNetworkRuleSetsComplete" }
     remediation: "WAF-SVC-SB-12. The Premium namespaces listed accept connections from any network (default action Allow, public network access not Disabled). Set the network rule set default action to Deny and add IP or virtual network rules for the known clients, or disable public network access and use a private endpoint. Only Premium namespaces can be restricted this way; use Azure RBAC roles (Data Sender, Data Receiver, Data Owner) at the narrowest scope and keep any remaining shared access keys in Key Vault -- role assignments are not read here, and the authorization rules are attached on domains.integration.serviceBusAuthorization."
     manual: false
   # Performance efficiency: no collected field
@@ -733,7 +733,7 @@ rules:
     title: "WAF-SVC-EG-06. Resources send diagnostic logs to a destination"
     severity: medium
     query: "$.opsPosture.diagnosticCoverage[?(@.type =~ /microsoft[.]eventgrid/ && @.coveragePct < 100)]"
-    assert: { type: countEquals, value: 0, gate: "$.opsPosture.diagnosticCoverage[?(@.type =~ /microsoft[.]eventgrid/)]" }
+    assert: { type: countEquals, value: 0, gate: "$.opsPosture.diagnosticCoverage[?(@.type =~ /microsoft[.]eventgrid/)]", completeGate: "$.opsPosture.diagnosticCoverage[?(@.type =~ /microsoft[.]eventgrid/ && @.complete == true)]" }
     remediation: "WAF-SVC-EG-06. Some Event Grid resources have no diagnostic setting. Send delivery failures and data-plane logs to Log Analytics and alert on failures."
     manual: false
   # Reliability: no collected field
@@ -856,7 +856,7 @@ rules:
     title: "WAF-SVC-FW-11. Firewalls send logs to a destination"
     severity: medium
     query: "$.opsPosture.diagnosticCoverage[?(@.type =~ /microsoft[.]network.azurefirewalls/ && @.coveragePct < 100)]"
-    assert: { type: countEquals, value: 0, gate: "$.opsPosture.diagnosticCoverage[?(@.type =~ /microsoft[.]network.azurefirewalls/)]" }
+    assert: { type: countEquals, value: 0, gate: "$.opsPosture.diagnosticCoverage[?(@.type =~ /microsoft[.]network.azurefirewalls/)]", completeGate: "$.opsPosture.diagnosticCoverage[?(@.type =~ /microsoft[.]network.azurefirewalls/ && @.complete == true)]" }
     remediation: "WAF-SVC-FW-11. Some firewalls have no diagnostic setting. Enable structured firewall logs to Log Analytics."
     manual: false
 
@@ -930,7 +930,7 @@ rules:
     title: "WAF-SVC-AGW-09. Gateways and WAF send diagnostic logs to a destination"
     severity: medium
     query: "$.opsPosture.diagnosticCoverage[?(@.type =~ /microsoft[.]network.applicationgateways/ && @.coveragePct < 100)]"
-    assert: { type: countEquals, value: 0, gate: "$.opsPosture.diagnosticCoverage[?(@.type =~ /microsoft[.]network.applicationgateways/)]" }
+    assert: { type: countEquals, value: 0, gate: "$.opsPosture.diagnosticCoverage[?(@.type =~ /microsoft[.]network.applicationgateways/)]", completeGate: "$.opsPosture.diagnosticCoverage[?(@.type =~ /microsoft[.]network.applicationgateways/ && @.complete == true)]" }
     remediation: "WAF-SVC-AGW-09. Some gateways have no diagnostic setting. Collect access, performance and firewall logs and send WAF logs to your SIEM."
     manual: false
   # Security: no collected field
@@ -1012,7 +1012,7 @@ rules:
     title: "WAF-SVC-LB-06. Load balancers send resource logs to a destination"
     severity: medium
     query: "$.opsPosture.diagnosticCoverage[?(@.type =~ /microsoft[.]network.loadbalancers/ && @.coveragePct < 100)]"
-    assert: { type: countEquals, value: 0, gate: "$.opsPosture.diagnosticCoverage[?(@.type =~ /microsoft[.]network.loadbalancers/)]" }
+    assert: { type: countEquals, value: 0, gate: "$.opsPosture.diagnosticCoverage[?(@.type =~ /microsoft[.]network.loadbalancers/)]", completeGate: "$.opsPosture.diagnosticCoverage[?(@.type =~ /microsoft[.]network.loadbalancers/ && @.complete == true)]" }
     remediation: "WAF-SVC-LB-06. Some load balancers have no diagnostic setting. Capture health event logs and metrics."
     manual: false
   # Operational excellence: evidence attached
@@ -1206,7 +1206,7 @@ rules:
     title: "WAF-SVC-VM-06. Microsoft Defender for Servers is enabled"
     severity: high
     query: "$.security.defenderPlans[?(@.name == 'VirtualMachines' && @.properties.pricingTier != 'Standard')]"
-    assert: { type: countEquals, value: 0, gate: "$.compute.virtualMachines[*]" }
+    assert: { type: countEquals, value: 0, gate: "$.compute.virtualMachines[*]", completeGate: "$.security.defenderPlansComplete" }
     remediation: "WAF-SVC-VM-06. Defender for Servers is not on the Standard tier in the subscriptions listed. Enable it for threat detection and an audit trail."
     manual: false
   # Operational excellence: `patchMode`
@@ -1486,7 +1486,7 @@ rules:
     title: "WAF-SVC-AFD-03. Profiles send logs and metrics to a destination"
     severity: medium
     query: "$.opsPosture.diagnosticCoverage[?(@.type =~ /microsoft[.]cdn.profiles/ && @.coveragePct < 100)]"
-    assert: { type: countEquals, value: 0, gate: "$.opsPosture.diagnosticCoverage[?(@.type =~ /microsoft[.]cdn.profiles/)]" }
+    assert: { type: countEquals, value: 0, gate: "$.opsPosture.diagnosticCoverage[?(@.type =~ /microsoft[.]cdn.profiles/)]", completeGate: "$.opsPosture.diagnosticCoverage[?(@.type =~ /microsoft[.]cdn.profiles/ && @.complete == true)]" }
     remediation: "WAF-SVC-AFD-03. Some profiles have no diagnostic setting. Capture access, health probe and WAF logs."
     manual: false
   # Reliability: no collected field
@@ -1498,7 +1498,7 @@ rules:
     # over to) or, with two or more, no health probe. Request timeouts and whether session affinity is wanted are
     # judgement and are only reported (probeRequestType, sessionAffinityEnabled on each row).
     query: "$.domains.afd.originGroups[?(@.hasRedundantOrigins == false || @.probeGap == true)]"
-    assert: { type: countEquals, value: 0, gate: ["$.domains.afd.originGroupsMeasured", "$.domains.afd.originsMeasured", "$.networking.cdnProfiles[?(@.sku =~ /AzureFrontDoor/i)]"] }
+    assert: { type: countEquals, value: 0, gate: ["$.domains.afd.originGroupsMeasured", "$.domains.afd.originsMeasured", "$.networking.cdnProfiles[?(@.sku =~ /AzureFrontDoor/i)]"], completeGate: ["$.domains.afd.originGroupsComplete", "$.domains.afd.originsComplete"] }
     remediation: "WAF-SVC-AFD-04. The origin groups listed have fewer than two enabled origins, or two or more origins and no health probe. Add a second enabled origin (ideally in another region) so Front Door can fail over, and enable health probes (HEAD requests keep the load low). A group whose origin list could not be read is not listed. Request timeouts and session affinity are shown on each row but are a judgement about the app, not scored."
     manual: false
   # Security: no collected field
@@ -1510,7 +1510,7 @@ rules:
     # Private Link use, the certificate type and HTTP-to-HTTPS redirect are read too (domains.afd.origins, customDomains,
     # routes) but they are choices, not violations, so they are evidence on the rows and not scored.
     query: "$.domains.afd.customDomains[?(@.tls12OrHigher == false)]"
-    assert: { type: countEquals, value: 0, gate: ["$.domains.afd.customDomainsMeasured", "$.networking.cdnProfiles[?(@.sku =~ /AzureFrontDoor/i)]"] }
+    assert: { type: countEquals, value: 0, gate: ["$.domains.afd.customDomainsMeasured", "$.networking.cdnProfiles[?(@.sku =~ /AzureFrontDoor/i)]"], completeGate: "$.domains.afd.customDomainsComplete" }
     remediation: "WAF-SVC-AFD-05. The custom domains listed allow a minimum TLS version below 1.2. Set the minimum TLS version to 1.2 on each. Whether origins are reached over Private Link (a Premium feature), whether HTTP is redirected to HTTPS on each route and whether a managed certificate is used are shown on the domain, origin and route rows but are a judgement, not scored; confirm origins accept traffic only from Front Door."
     manual: false
   # Performance efficiency: no collected field
@@ -1554,7 +1554,7 @@ rules:
     title: "WAF-SVC-TM-03. Profiles send diagnostic logs to a destination"
     severity: medium
     query: "$.opsPosture.diagnosticCoverage[?(@.type =~ /microsoft[.]network.trafficmanagerprofiles/ && @.coveragePct < 100)]"
-    assert: { type: countEquals, value: 0, gate: "$.opsPosture.diagnosticCoverage[?(@.type =~ /microsoft[.]network.trafficmanagerprofiles/)]" }
+    assert: { type: countEquals, value: 0, gate: "$.opsPosture.diagnosticCoverage[?(@.type =~ /microsoft[.]network.trafficmanagerprofiles/)]", completeGate: "$.opsPosture.diagnosticCoverage[?(@.type =~ /microsoft[.]network.trafficmanagerprofiles/ && @.complete == true)]" }
     remediation: "WAF-SVC-TM-03. Some profiles have no diagnostic setting. Enable them and review probe results."
     manual: false
   # Reliability: `dnsTtl`, `alwaysServeEndpointCount` (AB#9300, depth wiring). A profile with no TTL on its row reads null, and
@@ -1605,7 +1605,7 @@ rules:
     title: "WAF-SVC-VWAN-03. Hub gateways send diagnostic logs to a destination"
     severity: medium
     query: "$.opsPosture.diagnosticCoverage[?(@.type =~ /(vpngateways|expressroutegateways|p2svpngateways)/ && @.coveragePct < 100)]"
-    assert: { type: countEquals, value: 0, gate: "$.opsPosture.diagnosticCoverage[?(@.type =~ /(vpngateways|expressroutegateways|p2svpngateways)/)]" }
+    assert: { type: countEquals, value: 0, gate: "$.opsPosture.diagnosticCoverage[?(@.type =~ /(vpngateways|expressroutegateways|p2svpngateways)/)]", completeGate: "$.opsPosture.diagnosticCoverage[?(@.type =~ /(vpngateways|expressroutegateways|p2svpngateways)/ && @.complete == true)]" }
     remediation: "WAF-SVC-VWAN-03. Some VPN, ExpressRoute or point-to-site gateways in hubs have no diagnostic setting. Collect gateway, tunnel, route and IKE logs."
     manual: false
   # Reliability: evidence attached
@@ -1770,7 +1770,7 @@ rules:
     title: "WAF-SVC-FILES-05. Soft delete, snapshots and Azure Backup protect shares"
     severity: high
     query: "$.domains.storage.fileServiceProperties[?(@.shareDeleteRetentionEnabled == false)]"
-    assert: { type: countEquals, value: 0, gate: "$.domains.storage.fileServicePropertiesMeasured" }
+    assert: { type: countEquals, value: 0, gate: "$.domains.storage.fileServicePropertiesMeasured", completeGate: "$.domains.storage.fileServicePropertiesComplete" }
     remediation: "WAF-SVC-FILES-05. The accounts listed have share soft delete off, so a deleted share cannot be recovered. Turn share soft delete on. Only soft delete is read: share snapshots and Azure Backup are not tied to a storage account here, so confirm point-in-time restore by hand."
     manual: false
   # Security: `fileServiceProperties` `smbVersions` and `smbChannelEncryption` (null = every version or algorithm is allowed, which is a finding)
@@ -1778,7 +1778,7 @@ rules:
     title: "WAF-SVC-FILES-06. Identity-based authentication uses Kerberos with AES-256, SMB 3.1.1 with AES-256-GCM, and keys are in Key Vault"
     severity: medium
     query: "$.domains.storage.fileServiceProperties[?(@.smbVersions != 'SMB3.1.1' || @.smbChannelEncryption != 'AES-256-GCM')]"
-    assert: { type: countEquals, value: 0, gate: "$.domains.storage.fileServicePropertiesMeasured" }
+    assert: { type: countEquals, value: 0, gate: "$.domains.storage.fileServicePropertiesMeasured", completeGate: "$.domains.storage.fileServicePropertiesComplete" }
     remediation: "WAF-SVC-FILES-06. The accounts listed allow SMB versions other than 3.1.1 or channel encryption other than AES-256-GCM (an account that never restricted them allows every version and algorithm). Restrict SMB to 3.1.1 with AES-256-GCM once clients support it (Windows Server 2022 and Windows 11 or later); older clients then cannot connect. Whether authentication is Kerberos with AES-256 and where keys are held are not scored, so confirm those by hand."
     manual: false
   # Security: evidence attached

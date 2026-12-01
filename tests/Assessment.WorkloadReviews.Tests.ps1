@@ -14,6 +14,8 @@ BeforeAll {
     $script:Module = Get-Module AzureScout | Where-Object { $_.ModuleBase -eq $script:root } | Select-Object -First 1
     Import-Module powershell-yaml
 
+    # Issue #104: a fixture that says a dataset was Measured describes a read of ALL of it unless it says otherwise.
+    . (Join-Path $PSScriptRoot 'helpers/Add-ScoutTestCompleteFlag.ps1')
     function Invoke-ScoutTestRuleSet {
         param([string] $Pattern, $Collect, [string] $Assessment)
         & $script:Module {
@@ -21,7 +23,7 @@ BeforeAll {
             $sets = Get-RuleSet -Patterns $p
             $json = $c | ConvertTo-Json -Depth 30 | ConvertFrom-Json -Depth 30
             @(Invoke-Assessment -Collect $json -RuleSet $sets -Assessment $a)
-        } $Pattern $Collect $Assessment
+        } $Pattern (Add-ScoutTestCompleteFlag $Collect) $Assessment
     }
 
     $sub = '/subscriptions/00000000-0000-0000-0000-000000000001/resourceGroups/rg/providers'

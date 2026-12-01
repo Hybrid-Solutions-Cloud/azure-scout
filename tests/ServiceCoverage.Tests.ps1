@@ -330,8 +330,9 @@ Describe 'CAF Migrate readiness rules re-based from SMART' {
                 scheduledQueryRules   = @()
                 activityLogAlertRules = @()
             }
-            security      = [pscustomobject]@{ defenderPlans = @([pscustomobject]@{ properties = [pscustomobject]@{ pricingTier = 'Standard' } }) }
+            security      = [pscustomobject]@{ defenderPlansComplete = $true; defenderPlans = @([pscustomobject]@{ properties = [pscustomobject]@{ pricingTier = 'Standard' } }) }
             governance    = [pscustomobject]@{
+                managementGroupsAvailable = $true
                 managementGroups = @([pscustomobject]@{ name = 'mg1' })
                 policyAssignments = @([pscustomobject]@{ name = 'p1' }); policyAssignmentsAvailable = $true
                 roleAssignments = @([pscustomobject]@{ name = 'r1' }); roleAssignmentsAvailable = $true

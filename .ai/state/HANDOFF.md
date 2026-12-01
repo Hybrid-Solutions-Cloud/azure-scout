@@ -9,9 +9,21 @@ Sentinel connector, App Insights and AVD child lists moved into the 8-wide per-p
 GPv2 storage asked about blobs only; FeatureNotSupportedForAccount / AVS iSCSI-off / parent-deleted 404 are
 NotApplicable; ARG ResponsePayloadTooLarge read from the error body, then halve page / split batch (the old check read
 only "BadRequest"); Defender/policy/sub-diag sweep falls back to ARM REST when Az.Security, Az.PolicyInsights or
-Az.Monitor are missing (optional, not in RequiredModules). Pester 5 is NOT installed on this machine, so no test ran
-locally; CI is the first run. Not live-verified: policyStates POST without a body, secureScoreControls
-$expand=definition, parallel ingestion query. Next: CI green, live rerun on the same tenant, compare elapsed times.
+Az.Monitor are missing (optional, not in RequiredModules). Merged main (#111 completeness flags) into the branch.
+Pester 5.9.1 is saved to %LOCALAPPDATA%\PSModules (Documents\PowerShell\Modules is write-blocked on this VM); import
+it by path. Not live-verified: policyStates POST without a body, secureScoreControls $expand=definition, parallel
+ingestion query. Next: CI green, live rerun on the same tenant, compare elapsed times.
+
+## Session 2026-11-30 — completeness flags committed (#104); local cleanup
+
+The uncommitted completeness-flags work (#104) on `fix/completeness-flags` was committed and pushed as-is: every
+dataset now says whether ALL of its reads answered (`…Complete` / `…Available` + `…Reason`), rules declare
+`completeGate`, failed typed ARG queries land in `_meta.failedQueries`, partial datasets get a Partial
+collection-health row; documented in docs/assessment/assessment.md. No version bump, no release, not live-tested.
+Removed two leftover test fixtures (src/assess/rules/zzz-ab6817-fixture-*.yaml, recreated by
+FrameworkCurrency.Tests). Local cleanup per operator: dropped four stashes (Aug-Sep 2026, all older than main),
+deleted eight local branches already merged into main, fast-forwarded local main. gh CLI is not signed in on this VM.
+Next: bump version and release (three-mode test on one tenant), then #106-#108.
 
 ## Session 2026-11-26 (continued) — three-mode release test; assessment-only parity (3.18.21)
 

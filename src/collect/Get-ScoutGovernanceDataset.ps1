@@ -63,6 +63,11 @@ $ErrorActionPreference = 'Stop'
     `resourceLocks` -- every one an array, never $null. A dataset whose read failed is empty and
     a warning names it; a governance read must never take an inventory run down.
 
+    Issue #104: each of the four datasets also carries an availability flag and the reason -- `roleAssignmentsAvailable`,
+    `policyAssignmentsAvailable`, `budgetsAvailable`, `resourceLocksAvailable` and the matching `...Reason` -- and
+    `completeness[]` has the counts. A flag is $true only when EVERY read answered (an empty answer counts; a denied
+    or failed one does not), exactly as the PIM flags below. Before this, the flag meant "some rows came back".
+
     Also the Azure RBAC schedules from Get-ScoutRbacScheduleDataset: `pimEligibility[]`,
     `pimEligibilityAvailable`, `pimEligibilityReason`, `roleAssignmentSchedules[]`,
     `roleAssignmentSchedulesMeasured`, `roleAssignmentSchedulesReason`,
@@ -98,6 +103,9 @@ function Get-ScoutGovernanceDataset {
     }
     if (-not (Get-Command Invoke-AzRestMethod -ErrorAction SilentlyContinue)) {
         Import-Module Az.Accounts -ErrorAction Stop
+    }
+    if (-not (Get-Command Get-ScoutGovernanceReadSummary -ErrorAction SilentlyContinue)) {
+        . (Join-Path $PSScriptRoot 'Get-ScoutGovernanceReadSummary.ps1')
     }
 
     # Paged exactly as Import-Governance paged: Search-AzGraph rejects -Skip 0 (its ValidateRange
@@ -153,6 +161,7 @@ function Get-ScoutGovernanceDataset {
     # COME FROM HERE AND ONLY HERE -- query 3 is tenant-scoped and returns a different, wrong set
     # of assignments, so it is never allowed to contribute one.
     $authorization = @()
+    $authorizationFailed = 0
     try {
         $authorization = Invoke-ScoutGovernanceArg @'
 authorizationresources
@@ -160,7 +169,10 @@ authorizationresources
 | project name, id, type, properties
 '@
     }
-    catch { Write-Warning "Get-ScoutGovernanceDataset: authorization query failed; role assignments and role names will be empty: $($_.Exception.Message)" }
+    catch {
+        $authorizationFailed = 1
+        Write-Warning "Get-ScoutGovernanceDataset: authorization query failed; role assignments and role names will be empty: $($_.Exception.Message)"
+    }
 
     $authorization = @($authorization | Where-Object { $_ })
     $roleAssignments = @($authorization | Where-Object {
@@ -205,6 +217,7 @@ authorizationresources
     # The nested `properties` object is kept whole so the assessment rules' JSONPaths
     # (@.properties.enforcementMode / .parameters / .displayName) resolve exactly as before.
     $policyAssignments = @()
+    $policyFailed = 0
     try {
         $policyAssignments = Invoke-ScoutGovernanceArg @'
 policyresources
@@ -212,7 +225,10 @@ policyresources
 | project name, id, type, properties
 '@
     }
-    catch { Write-Warning "Get-ScoutGovernanceDataset: policy-assignment query failed: $($_.Exception.Message)" }
+    catch {
+        $policyFailed = 1
+        Write-Warning "Get-ScoutGovernanceDataset: policy-assignment query failed: $($_.Exception.Message)"
+    }
 
     # ---- budgets + resource locks: neither is Resource Graph-indexed --------------------------
     # Read-only ARM GETs on the ambient Az context (works headless under an SPN login). One
@@ -244,6 +260,11 @@ policyresources
     $sourceOperations = [System.Collections.Generic.List[object]]::new()
     foreach ($operation in @($rbacSchedules.sourceOperations)) { if ($null -ne $operation) { $sourceOperations.Add($operation) } }
 
+    # Issue #104: a read ANSWERED only when ARM returned 200 (an empty `value` is a real answer). Anything
+    # else -- a denied, throttled, disabled-subscription or transport failure -- is counted, with its HTTP
+    # status class when there was one, so a partial dataset is never mistaken for a complete one.
+    $budgetsFailed = 0; $budgetStatus = [System.Collections.Generic.List[string]]::new()
+    $locksFailed = 0; $lockStatus = [System.Collections.Generic.List[string]]::new()
     foreach ($sub in $subIds) {
         try {
             $resp = Invoke-AzRestMethod -Method GET -Path "/subscriptions/$sub/providers/Microsoft.Consumption/budgets?api-version=2023-11-01"
@@ -251,8 +272,15 @@ policyresources
                 $val = ($resp.Content | ConvertFrom-Json -Depth 100).value
                 if ($val) { $budgets += $val }
             }
+            else {
+                $budgetsFailed++
+                $budgetStatus.Add($(if ($resp) { [string]$resp.StatusCode } else { '' }))
+            }
         }
-        catch { Write-Warning "Get-ScoutGovernanceDataset: budgets read failed for $sub`: $($_.Exception.Message)" }
+        catch {
+            $budgetsFailed++
+            Write-Warning "Get-ScoutGovernanceDataset: budgets read failed for $sub`: $($_.Exception.Message)"
+        }
 
         try {
             $resp = Invoke-AzRestMethod -Method GET -Path "/subscriptions/$sub/providers/Microsoft.Authorization/locks?api-version=2020-05-01"
@@ -260,8 +288,24 @@ policyresources
                 $val = ($resp.Content | ConvertFrom-Json -Depth 100).value
                 if ($val) { $locks += $val }
             }
+            else {
+                $locksFailed++
+                $lockStatus.Add($(if ($resp) { [string]$resp.StatusCode } else { '' }))
+            }
         }
-        catch { Write-Warning "Get-ScoutGovernanceDataset: resource-lock read failed for $sub`: $($_.Exception.Message)" }
+        catch {
+            $locksFailed++
+            Write-Warning "Get-ScoutGovernanceDataset: resource-lock read failed for $sub`: $($_.Exception.Message)"
+        }
+    }
+
+    $noSubscriptions = 'No subscription was available to read from.'
+    $roleSummary = Get-ScoutGovernanceReadSummary -Label 'Role assignments' -Unit 'query scope(s)' -Asked 1 -Failed $authorizationFailed
+    $policySummary = Get-ScoutGovernanceReadSummary -Label 'Policy assignments' -Unit 'query scope(s)' -Asked 1 -Failed $policyFailed
+    $budgetSummary = Get-ScoutGovernanceReadSummary -Label 'Budgets' -Unit 'subscription(s)' -Asked $subIds.Count -Failed $budgetsFailed -StatusCode $budgetStatus.ToArray() -NothingAskedReason "Budgets were not read. $noSubscriptions"
+    $lockSummary = Get-ScoutGovernanceReadSummary -Label 'Resource locks' -Unit 'subscription(s)' -Asked $subIds.Count -Failed $locksFailed -StatusCode $lockStatus.ToArray() -NothingAskedReason "Resource locks were not read. $noSubscriptions"
+    foreach ($summary in @($roleSummary, $policySummary, $budgetSummary, $lockSummary)) {
+        if ($summary.Reason -and $summary.Asked -gt 0) { Write-Warning "Get-ScoutGovernanceDataset: $($summary.Reason)" }
     }
 
     # Every dataset is normalised to a genuine array of real objects. The paged helper's
@@ -275,6 +319,16 @@ policyresources
         policyAssignments = @($policyAssignments | Where-Object { $_ })
         budgets           = @($budgets           | Where-Object { $_ })
         resourceLocks     = @($locks             | Where-Object { $_ })
+        # Issue #104: $true only when every read of the dataset answered; the Reason says how many did not.
+        roleAssignmentsAvailable   = [bool]$roleSummary.Available
+        roleAssignmentsReason      = $roleSummary.Reason
+        policyAssignmentsAvailable = [bool]$policySummary.Available
+        policyAssignmentsReason    = $policySummary.Reason
+        budgetsAvailable           = [bool]$budgetSummary.Available
+        budgetsReason              = $budgetSummary.Reason
+        resourceLocksAvailable     = [bool]$lockSummary.Available
+        resourceLocksReason        = $lockSummary.Reason
+        completeness               = @($roleSummary, $policySummary, $budgetSummary, $lockSummary)
         pimEligibility                  = @($rbacSchedules.pimEligibility | Where-Object { $_ })
         pimEligibilityAvailable         = [bool]$rbacSchedules.pimEligibilityAvailable
         pimEligibilityReason            = $rbacSchedules.pimEligibilityReason

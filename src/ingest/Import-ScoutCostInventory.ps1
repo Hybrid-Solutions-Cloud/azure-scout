@@ -166,8 +166,26 @@ function Import-ScoutCostInventory {
         }
     }
 
+    # Issue #104. `available` is deliberately generous (a MIXED result, some subscriptions blocked and some not, is still
+    # available: "some data is missing" is a different finding from "no data was gathered"). It is therefore not enough
+    # for a rule that passes on "no anomaly was found" or fails on "no cost row exists": the blocked subscriptions' cost
+    # is not in either set. `complete` is true only when no subscription was blocked, and `reason` says how many were.
+    $blockedCount = @($blockedSubscriptions).Count
+    $complete = [bool]$available -and ($blockedCount -eq 0)
+    $completeReason = $null
+    if (-not $complete) {
+        $completeReason = if (-not $available) {
+            'Cost data was not read in this run: the Cost Management module is not available, or every subscription was blocked.'
+        }
+        else {
+            "Cost data was read for $($totalSubs - $blockedCount) of $totalSubs subscription(s); $blockedCount did not answer (billing access). Checks that need the whole set read Not assessed."
+        }
+    }
+
     $finops = [pscustomobject]@{
         available             = [bool]$available
+        complete              = [bool]$complete
+        reason                = $completeReason
         moduleAvailable       = [bool]$moduleAvailable
         costRows              = @($costRows)
         blockedSubscriptions  = @($blockedSubscriptions)

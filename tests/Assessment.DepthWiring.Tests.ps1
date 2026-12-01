@@ -46,10 +46,13 @@ BeforeAll {
         return $rule
     }
 
+    # Issue #104: a fixture that says a dataset was Measured describes a read of ALL of it unless it says otherwise.
+    . (Join-Path $PSScriptRoot 'helpers/Add-ScoutTestCompleteFlag.ps1')
+
     function Get-DepthFinding {
         param([string] $Set, [string] $Id, [hashtable] $Collect)
         $rule = Get-DepthRule -Set $Set -Id $Id
-        $json = $Collect | ConvertTo-Json -Depth 30 | ConvertFrom-Json -Depth 30
+        $json = Add-ScoutTestCompleteFlag -Collect $Collect
         return Invoke-Rule -Rule $rule -Collect $json -Area $script:RuleSets[$Set].Area -Framework $script:RuleSets[$Set].Framework
     }
 

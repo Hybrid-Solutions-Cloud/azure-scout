@@ -51,7 +51,7 @@ rules:
     title: "Cost and usage data is ingested into a single accessible repository"
     severity: medium
     query: "$.finops.costRows[*]"
-    assert: { type: exists, gate: "$.finops.available" }
+    assert: { type: exists, gate: "$.finops.available", completeGate: "$.finops.complete" }
     remediation: "Install Az.CostManagement ('Install-Module Az.CostManagement -Scope CurrentUser') and ensure the signed-in identity holds Cost Management Reader (or an equivalent EA/MCA billing role) so Scout's cost pull can run. No non-Azure cost source is ever ingested -- FINOPS-U01 only evidences the single-cloud half of this capability."
     manual: false
 
@@ -75,7 +75,7 @@ rules:
     title: "Anomalies (spikes, unexpected changes) are proactively identified and reacted to"
     severity: medium
     query: "$.finops.anomalies[*]"
-    assert: { type: countEquals, value: 0, gate: "$.finops.available" }
+    assert: { type: countEquals, value: 0, gate: "$.finops.available", completeGate: "$.finops.complete" }
     remediation: "Review and root-cause the flagged cost anomalies (Get-ScoutCostAnomaly's spike/z-score/IQR detection, wired into the collect pipeline by AB#6826). A Pass here means detection ran and found nothing unresolved, not that detection never ran -- see the gate note above."
     manual: false
 

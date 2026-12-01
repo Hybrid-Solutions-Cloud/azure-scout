@@ -1189,7 +1189,7 @@ function Get-ScoutArmChildResource {
         # keeps the known account shapes from being asked at all; this catches any shape it does not
         # know. The account has nothing of that kind to read, so it is not a failure (#108).
         if ($StatusCode -eq 400 -and $DatasetName -like 'Storage*' -and $Message -match '(?i)FeatureNotSupportedForAccount') {
-            Write-ArmChildOperation @Operation -Uri $CurrentPath -Status 'NotApplicable' -Reason "Not applicable: the storage account '$ParentName' does not support this service."
+            Write-ArmChildOperation @Operation -Uri $CurrentPath -Status 'Empty' -Reason "The storage account '$ParentName' does not offer this service, so there is nothing of this kind to list."
             if ($null -ne $Outcome) { $Outcome['Answered'] = $true }
             return $null
         }
@@ -1197,18 +1197,20 @@ function Get-ScoutArmChildResource {
         # with 400 "IscsiMultipath is not enabled for private cloud": the feature is off, so there is
         # nothing to list. Seen live on two private clouds.
         if ($DatasetName -eq 'AvsIscsiPaths' -and $StatusCode -eq 400 -and $Message -match '(?i)IscsiMultipath is not enabled') {
-            Write-ArmChildOperation @Operation -Uri $CurrentPath -Status 'NotApplicable' -Reason "Not applicable: iSCSI multipath is not enabled on private cloud '$ParentName'."
+            Write-ArmChildOperation @Operation -Uri $CurrentPath -Status 'Empty' -Reason "iSCSI multipath is not enabled on private cloud '$ParentName', so it has no iSCSI paths."
             if ($null -ne $Outcome) { $Outcome['Answered'] = $true }
             return $null
         }
         # The PARENT itself is gone: it was in the Resource Graph snapshot but was deleted before its
         # child was read (seen live: short-lived public IPs in a Databricks-managed resource group,
         # deleted during a 90-minute sweep). ARM answers 404 ResourceNotFound naming the parent. There
-        # is nothing to assess on a resource that no longer exists, so this is not a failure.
+        # is nothing to assess on a resource that no longer exists, so this is not a failure. Its status
+        # is ParentDeleted, which ConvertFrom-ScoutInventory leaves out of the completeness counts (#104)
+        # -- neither answered (it would lower coverage) nor unread (it would make the dataset Partial).
         if ($StatusCode -eq 404 -and -not [string]::IsNullOrWhiteSpace($ParentName) -and
             $Message -match '(?i)\b(ResourceNotFound|ParentResourceNotFound)\b' -and
             $Message -match ("(?i)/" + [regex]::Escape($ParentName) + "'")) {
-            Write-ArmChildOperation @Operation -Uri $CurrentPath -Status 'NotApplicable' -Reason "Not applicable: '$ParentName' was deleted after discovery."
+            Write-ArmChildOperation @Operation -Uri $CurrentPath -Status 'ParentDeleted' -Reason "'$ParentName' was deleted after discovery; there is nothing left to read."
             if ($null -ne $Outcome) { $Outcome['Answered'] = $true }
             return $null
         }
@@ -1399,7 +1401,9 @@ function Get-ScoutArmChildResource {
             if ($NullWhenAbsent) { return $null }
             return 0
         }
-        return @($Found.Value).Count
+        # Blank entries are not entries: the SQL security alert policy returns mailAddresses: ["] when none
+        # is configured (issue #106), which counted as one address.
+        return @($Found.Value | Where-Object { $null -ne $_ -and -not ($_ -is [string] -and [string]::IsNullOrWhiteSpace($_)) }).Count
     }
 
     function Get-NamespaceSkuName {

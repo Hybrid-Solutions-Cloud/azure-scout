@@ -553,9 +553,81 @@ directly with `-Assessment <Name>` — the filter is a menu courtesy, not an aut
 check. `CAF: Migrate readiness` is gated separately, on whether the estate actually has migration data to score.
 :::
 
+## Partly read data: a check is never scored on it
+
+**The rule.** A check never Passes or Fails on data that was only partly read. It reads **Not assessed**, and the
+finding says why: which dataset, and how many of its reads did not answer. Counts and dataset names only -- never a
+subscription, resource or user name.
+
+That is easy to state and easy to break, because an empty list means two different things: "this estate has none" and
+"the read failed". Scout used to report a dataset as available because *some* rows came back; a rule such as "no SQL
+database has transparent data encryption turned off" then passed over 37 databases when 3 had never been read. Every
+dataset now says whether **all** of its reads answered. An *empty answer counts as an answer* (a subscription with no
+budget answered); a failed, denied, throttled or not-registered read does not.
+
+| Where the data comes from | Flag in `collect.json` | True only when | Reason (when not) |
+|---|---|---|---|
+| Governance: policy assignments, role assignments, budgets, resource locks, management groups | `governance.policyAssignmentsAvailable`, `roleAssignmentsAvailable`, `budgetsAvailable`, `resourceLocksAvailable`, `managementGroupsAvailable` | every read answered (one query, or one read per subscription); for management groups, the tenant-level read answered (the narrower default-scope retry cannot see management groups, so it is not an answer) | `…Reason`: for example *Budgets was read for 39 of 42 subscription(s); 3 did not answer (HTTP 403)* |
+| PIM schedules | `governance.pimEligibilityAvailable`, `roleAssignmentSchedulesMeasured`, `privilegedAccessMeasured` | every subscription answered | `…Reason` |
+| Per-resource ARM reads (the sub-resource sweep: storage, SQL, web apps, Front Door, Azure VMware Solution and the rest) | `<dataset>Measured` and `<dataset>Complete`, for example `domains.databases.sqlTdeMeasured` / `sqlTdeComplete` | `Measured`: at least one read answered. `Complete`: **every** parent's read answered | `<dataset>Reason` |
+| Diagnostic-settings coverage | `opsPosture.diagnosticCoverageMeasured` / `diagnosticCoverageComplete`, and `complete`, `asked`, `unread` on each type's row | every resource's read answered (per type on its own row) | `diagnosticCoverageReason` |
+| Per-subscription REST reads | `management.advisorScoresComplete`, `security.defenderPlansComplete`, `hybrid.arcSitesComplete`, `governance.policyDefinitionsComplete`, `policySetDefinitionsComplete` | every subscription answered | the matching `…Reason` |
+| Typed Resource Graph queries | `_meta.failedQueries[]` (`Key`, `Paths`, `Asked`, `Failed`, `Reason`) | the query answered for every scope | `Reason` |
+| Azure Advisor | `advisorAvailable` | Resource Graph answered in full | none: the per-subscription fallback is never complete |
+
+Every dataset read in part also gets a row in collection health (`_meta.collectionHealth`, shown in the React report
+under *Collection health*) with `Status = Partial` and `ScopesAsked`, `ScopesAnswered` and `ScopesFailed`. A Partial row
+never stops the rest of the collect from scoring.
+
+### How a rule uses it
+
+Which outcome partial data can make wrong depends on what the rule asks.
+
+| The rule asks | Partial data can make this wrong | So with a flag that is not true |
+|---|---|---|
+| "no row matches the violation" (`countEquals: 0`, `notExists`, `countLessThan`) | a **Pass** (the violating row may be in the part nobody read) | Pass becomes **Not assessed**; a **Fail** is kept: a violation that *was* found is a fact |
+| "a row matching the good state exists" (`exists`, `countGreaterThan`) | a **Fail** (the good row may be in the part nobody read) | Fail becomes **Not assessed**; a **Pass** is kept: a good row that *was* found is a fact |
+| an exact count (`countEquals` above 0) | either | both become **Not assessed** |
+| a percentage (`percentageAtLeast`) | every outcome (both the numerator and the denominator are partial) | **Not assessed** |
+
+A rule declares this as data, in its `assert`:
+
+```yaml
+assert:
+  type: countEquals
+  value: 0
+  gate: "$.domains.databases.sqlTdeMeasured"          # nothing was read at all: Not assessed, whatever the outcome
+  completeGate: "$.domains.databases.sqlTdeComplete"   # read in part: only the outcome above is held back
+```
+
+`gate` is the all-or-nothing check (governance, PIM, Conditional Access and Advisor use it alone: their flags already
+mean "every read answered"). `completeGate` takes a path or a list of paths that must all be open, and is only
+consulted when the rule's outcome is one partial data could overturn. A path that matches nothing, or resolves to
+`false`, is closed. Diagnostic-coverage rules about one resource type gate on that type's own row
+(`…diagnosticCoverage[?(@.type == '…' && @.complete == true)]`), so an unread Key Vault does not hold back the storage rule.
+
+A typed Resource Graph query that failed (it returns an empty list, which is also what "none" looks like) is recorded in
+`_meta.failedQueries` with the dataset paths it feeds. Any rule whose `query`, `join` sides or `denominatorQuery` starts at
+one of those paths reads **Not assessed**; no rule needs to declare anything.
+
+### What the finding and the report say
+
+A finding that reads Not assessed carries `NotAssessedReason` (the sentence above) and `NotAssessedCause`:
+`Partial` (the data was read in part or not at all, and the collector says how much), `NotCollected` (a flag is closed
+and nothing says why) or `NoData` (nothing of this kind exists in the estate -- not a collection problem). The React
+report shows the reason under each Not-assessed check in the review agenda, adds a **Scopes** column (answered of asked)
+to *Collection health*, and summarises how many checks each partial dataset held back.
+
+### Drift across runs
+
+Drift compares a run with the previous run of the **same tenant**. Every run under one report folder shares one history
+(`<report folder>/.scout-history/findings-history.json`), assessment-only and combined runs alike; each record carries the
+run folder and the tenant, so two tenants scanned into one folder are never compared with each other. A multi-tenant run
+gives every tenant its own folder, so tenants stay apart by construction.
+
 ## Scoring
 
-- Each rule evaluates to **Pass**, **Fail**, **Partial**, **Manual**, **Unknown**, or **Error**.
+- Each rule evaluates to **Pass**, **Fail**, **Partial**, **Manual**, **Not assessed**, **Unknown**, or **Error**. A rule never Passes or Fails on data that was only partly read -- see [Partly read data](#partly-read-data-a-check-is-never-scored-on-it) below.
 - Framework scores are the rule-count-weighted roll-up of area/pillar scores.
 - `Unknown`/`Error` are surfaced, never silently dropped — a broken rule cannot inflate a score.
 - The **`Manual`** status intentionally hands the un-automatable checks to a human, with the collected evidence already attached.

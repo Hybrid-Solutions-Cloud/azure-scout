@@ -1057,7 +1057,8 @@ Describe 'Invoke-Collect -- Azure VMware Solution in collect.json' {
         It 'leaves every dataset empty and every Measured flag false, so a rule reports NotAssessed' {
             $avs = $script:Denied.domains.avs
             foreach ($property in $avs.PSObject.Properties) {
-                if ($property.Name -like '*Measured') { $property.Value | Should -BeFalse -Because $property.Name }
+                if ($property.Name -like '*Measured' -or $property.Name -like '*Complete') { $property.Value | Should -BeFalse -Because $property.Name }
+                elseif ($property.Name -like '*Reason') { [string]$property.Value | Should -Not -BeNullOrEmpty -Because "$($property.Name) says why nothing was read" }
                 else { @($property.Value).Count | Should -Be 0 -Because $property.Name }
             }
             @($script:Denied.compute.privateClouds).Count | Should -Be 2 -Because 'the private clouds themselves come from Resource Graph, not the sweep'
@@ -1074,7 +1075,8 @@ Describe 'Invoke-Collect -- Azure VMware Solution in collect.json' {
         It 'asks nothing about AVS and declares the section empty and unmeasured' {
             @($script:StubCalls | Where-Object { $_ -match '(?i)Microsoft\.AVS' }).Count | Should -Be 0
             foreach ($property in $script:NoAvs.domains.avs.PSObject.Properties) {
-                if ($property.Name -like '*Measured') { $property.Value | Should -BeFalse -Because $property.Name }
+                if ($property.Name -like '*Measured' -or $property.Name -like '*Complete') { $property.Value | Should -BeFalse -Because $property.Name }
+                elseif ($property.Name -like '*Reason') { [string]$property.Value | Should -Not -BeNullOrEmpty -Because "$($property.Name) says why nothing was read" }
                 else { @($property.Value).Count | Should -Be 0 -Because $property.Name }
             }
         }
@@ -1089,7 +1091,8 @@ Describe 'Invoke-Collect -- Azure VMware Solution in collect.json' {
         It 'declares the same domains.avs keys as the inventory path, empty and unmeasured' {
             $script:Typed.domains.avs.PSObject.Properties.Name | Should -Be $script:Collect.domains.avs.PSObject.Properties.Name
             foreach ($property in $script:Typed.domains.avs.PSObject.Properties) {
-                if ($property.Name -like '*Measured') { $property.Value | Should -BeFalse -Because $property.Name }
+                if ($property.Name -like '*Measured' -or $property.Name -like '*Complete') { $property.Value | Should -BeFalse -Because $property.Name }
+                elseif ($property.Name -like '*Reason') { [string]$property.Value | Should -Not -BeNullOrEmpty -Because "$($property.Name) says why nothing was read" }
                 else { @($property.Value).Count | Should -Be 0 -Because $property.Name }
             }
         }

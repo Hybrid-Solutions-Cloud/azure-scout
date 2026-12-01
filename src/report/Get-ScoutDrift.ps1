@@ -54,6 +54,13 @@ $ErrorActionPreference = 'Stop'
     Required — drift has no meaning without a stable, caller-controlled id
     to compare across.
 
+.PARAMETER ScopeId
+    Issue #104. What the run measured -- normally the tenant id. Drift compares a run with the previous run of the SAME
+    scope: one history folder is shared by every run under a base folder, and two tenants scanned into the same base
+    folder must not be compared with each other. Each record stores the scope it was taken under. A record with no
+    scope (written before this parameter existed) is treated as comparable, so an existing history keeps working;
+    with no -ScopeId every record is comparable, exactly as before.
+
 .OUTPUTS
     [pscustomobject] with RunId/GeneratedOn/IsBaseline/PreviousRunId/
     OverallScore/PreviousScore/ScoreDelta/Summary/Findings — see
@@ -66,7 +73,8 @@ function Get-ScoutDrift {
     param(
         $Findings,
         [string] $HistoryPath,
-        [string] $RunId
+        [string] $RunId,
+        [string] $ScopeId
     )
 
     if ($null -eq $Findings) {
@@ -128,7 +136,12 @@ function Get-ScoutDrift {
         }
     }
 
-    $priorCandidates = @($history | Where-Object { (Get-ScoutDriftProp $_ 'RunId') -ne $RunId })
+    $priorCandidates = @($history | Where-Object {
+            if ((Get-ScoutDriftProp $_ 'RunId') -eq $RunId) { return $false }
+            if ([string]::IsNullOrWhiteSpace($ScopeId)) { return $true }
+            $recordScope = [string](Get-ScoutDriftProp $_ 'ScopeId')
+            return ([string]::IsNullOrWhiteSpace($recordScope) -or $recordScope -ieq $ScopeId)
+        })
     $previous = if ($priorCandidates.Count -gt 0) { $priorCandidates[-1] } else { $null }
     $isBaseline = ($null -eq $previous)
 
@@ -220,6 +233,7 @@ function Get-ScoutDrift {
     }
     $newRecord = [pscustomobject]@{
         RunId        = $RunId
+        ScopeId      = $(if ([string]::IsNullOrWhiteSpace($ScopeId)) { $null } else { $ScopeId })
         Timestamp    = (Get-Date).ToString('o')
         OverallScore = $currentScore
         Statuses     = [pscustomobject]$statusesForStorage

@@ -118,7 +118,7 @@ rules:
     title: "WAF-AVDAZ-SE-05. Microsoft Defender for Servers is enabled"
     severity: high
     query: "$.security.defenderPlans[?(@.name == 'VirtualMachines' && @.properties.pricingTier != 'Standard')]"
-    assert: { type: countEquals, value: 0, gate: "$.compute.avdHostPools[*]" }
+    assert: { type: countEquals, value: 0, gate: "$.compute.avdHostPools[*]", completeGate: "$.security.defenderPlansComplete" }
     remediation: "WAF-AVDAZ-SE-05. Defender for Servers is not on the Standard tier in the subscriptions listed. Enable it for subscriptions that host session hosts. (Checked per subscription, not per host pool.)"
     manual: false
   - id: WAF-AVDAZ-SE-06
@@ -248,7 +248,7 @@ rules:
     severity: high
     # diagnostic-settings coverage of host pools and workspaces; the Azure Monitor agent and data collection rules on session hosts are not tied to a host pool, so they are not scored
     query: "$.opsPosture.diagnosticCoverage[?(@.type =~ /^microsoft[.]desktopvirtualization.(hostpools|workspaces)$/ && @.coveragePct < 100)]"
-    assert: { type: countEquals, value: 0, gate: "$.opsPosture.diagnosticCoverage[?(@.type =~ /^microsoft[.]desktopvirtualization.(hostpools|workspaces)$/)]" }
+    assert: { type: countEquals, value: 0, gate: "$.opsPosture.diagnosticCoverage[?(@.type =~ /^microsoft[.]desktopvirtualization.(hostpools|workspaces)$/)]", completeGate: "$.opsPosture.diagnosticCoverage[?(@.type =~ /^microsoft[.]desktopvirtualization.(hostpools|workspaces)$/ && @.complete == true)]" }
     remediation: "WAF-AVDAZ-OE-03. Some host pools or workspaces have no diagnostic setting. Send host pool and workspace diagnostics to Log Analytics (AVD Insights). Session hosts also need the Azure Monitor agent with a data collection rule; that is not scored here, so confirm it by hand."
     manual: false
   - id: WAF-AVDAZ-OE-04

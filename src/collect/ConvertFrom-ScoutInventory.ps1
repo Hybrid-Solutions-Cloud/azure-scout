@@ -371,7 +371,14 @@ function ConvertFrom-ScoutInventory {
         # loop runs once per row of the whole estate (50k on the audited run) and the probe is ~16x cheaper.
         if ($null -ne $resource.PSObject.Properties['AZSCDiscoveryTwin']) { continue }
         $id = [string] (Get-ScoutProp $resource 'id')
-        if ($id -and -not $seenIds.Add($id)) { continue }
+        # Issue #106. A swept sub-resource row (AZSC/...) can share its id with a Resource Graph row of
+        # the real type when Resource Graph indexes that type too -- Front Door endpoints
+        # (microsoft.cdn/profiles/afdendpoints) are. De-duplicating on the id alone dropped whichever
+        # arrived second, so the endpoints dataset came back empty although the sweep had answered.
+        # A swept row is only a duplicate of another row of the SAME type.
+        $rowTypeForDedup = [string] (Get-ScoutProp $resource 'type')
+        $dedupKey = if ($rowTypeForDedup -like 'AZSC/*') { $rowTypeForDedup + '|' + $id } else { $id }
+        if ($id -and -not $seenIds.Add($dedupKey)) { continue }
         $rows.Add($resource)
     }
 
@@ -1334,15 +1341,38 @@ function ConvertFrom-ScoutInventory {
         if ($rowId) { $typeById[$rowId.ToLowerInvariant()] = ([string](Get-ScoutProp $row 'type')).ToLowerInvariant() }
     }
     $checkedParents = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    # Issue #104: a parent whose read did NOT answer (failed, denied, throttled, provider not registered) is not
+    # "checked with no coverage" -- it is unread. It is kept out of the coverage figures and counted here, per
+    # type, so a rule that passes on "no type is under-covered" can tell a full read from a partial one.
+    $unreadParents = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($operation in $diagnosticOperations) {
-        if ([string]$operation.Status -notin 'Success', 'Empty') { continue }
         $uri = [string]$operation.Uri
         $marker = $uri.IndexOf('/providers/Microsoft.Insights/diagnosticSettings', [StringComparison]::OrdinalIgnoreCase)
         if ($marker -le 0) { continue }
         $parentPath = $uri.Substring(0, $marker)
         $schemeEnd = $parentPath.IndexOf('/subscriptions/', [StringComparison]::OrdinalIgnoreCase)
         if ($schemeEnd -gt 0) { $parentPath = $parentPath.Substring($schemeEnd) }
+        # A resource deleted between discovery and this read no longer exists: it is neither checked nor
+        # unread, so it is left out of the coverage figures altogether (#110).
+        if ([string]$operation.Status -eq 'ParentDeleted') { continue }
+        if ([string]$operation.Status -notin 'Success', 'Empty') { [void]$unreadParents.Add($parentPath); continue }
         [void]$checkedParents.Add($parentPath)
+    }
+    foreach ($unreadParent in @($unreadParents)) { [void]$checkedParents.Remove($unreadParent) }
+    $unreadByType = @{}
+    foreach ($unreadParent in $unreadParents) {
+        $unreadType = $typeById[$unreadParent.ToLowerInvariant()]
+        if ($unreadType) { $unreadByType[$unreadType] = 1 + $(if ($unreadByType.ContainsKey($unreadType)) { $unreadByType[$unreadType] } else { 0 }) }
+    }
+    $diagnosticAsked = $checkedParents.Count + $unreadParents.Count
+    $result['diagnosticCoverageComplete'] = ($diagnosticAsked -gt 0) -and ($unreadParents.Count -eq 0)
+    $result['diagnosticCoverageReason'] = if ($result['diagnosticCoverageComplete']) { $null }
+        elseif ($diagnosticAsked -eq 0) { 'This dataset was not read in this run: no request was made for it (the sweep did not run, or there was nothing of that kind to read).' }
+        else { "ResourceDiagnosticSettings was read for $($checkedParents.Count) of $diagnosticAsked resource(s); $($unreadParents.Count) could not be read." }
+    $diagnosticCompletenessRecord = [pscustomobject]@{
+        Key = 'diagnosticCoverage'; Dataset = 'ResourceDiagnosticSettings'; Measured = [bool]$result['diagnosticCoverageMeasured']
+        Complete = [bool]$result['diagnosticCoverageComplete']; Asked = $diagnosticAsked; Answered = $checkedParents.Count
+        Failed = $unreadParents.Count; NotApplicable = 0; ViaUnread = 0; Reason = $result['diagnosticCoverageReason']
     }
     $coveredParents = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($row in @(Select-ByType 'AZSC/ARMChild/ResourceDiagnosticSettings')) {
@@ -1356,11 +1386,17 @@ function ConvertFrom-ScoutInventory {
         } | Where-Object { $_.Name -ne 'unknown' } | Sort-Object Name | ForEach-Object {
             $total = $_.Count
             $withDiag = @($_.Group | Where-Object { $coveredParents.Contains($_) }).Count
+            $typeUnread = if ($unreadByType.ContainsKey($_.Name)) { [int] $unreadByType[$_.Name] } else { 0 }
             [pscustomobject]@{
                 type        = $_.Name
                 total       = $total
                 withDiag    = $withDiag
                 coveragePct = if ($total -gt 0) { [Math]::Round(([double] $withDiag / $total) * 100, 1) } else { [double] 0 }
+                # Issue #104: how many resources of this type the sweep asked about, how many did not answer,
+                # and whether every one did. A rule about ONE type gates on its own row's `complete`.
+                asked       = $total + $typeUnread
+                unread      = $typeUnread
+                complete    = ($typeUnread -eq 0)
             }
         }
     )
@@ -1404,6 +1440,106 @@ function ConvertFrom-ScoutInventory {
         return , $checked
     }
 
+    # ---- issue #104: was EVERY parent's read answered? ----------------------------------------------------------
+    # `<dataset>Measured` above says at least one GET answered. It cannot say that all of them did, and a rule that
+    # passes when it finds no violating row would pass on a sweep where 3 of 40 parents were denied. So each sweep
+    # dataset also gets
+    #     <dataset>Complete   $true only when EVERY parent the sweep asked about answered. An empty answer counts
+    #                         (no firewall rule is a real answer); a failed, denied, throttled or not-registered
+    #                         read does not.
+    #     <dataset>Reason     $null when complete, otherwise how many parents answered and how many did not --
+    #                         counts and the dataset name only, never a resource name or an id.
+    # A rule that Pass-es on absence gates on Complete (`assert.completeGate`); a violation found in the parents that
+    # DID answer is still a Fail. `sweepCompleteness` carries the counts for collection health.
+    #
+    # The question is asked of the source operations, one per GET, keyed by the parent the GET was about. A parent
+    # the sweep never asked about (a FileStorage account has no blob service, `master` is not a user database) is
+    # not "unread": the sweep decides who it asks, and every one of them is accounted for here.
+    $sweepState = @{ Index = $null }
+    $sweepCompletenessRecords = [System.Collections.Generic.List[object]]::new()
+    [void] $sweepCompletenessRecords.Add($diagnosticCompletenessRecord)
+    # A second-level dataset (datastores of a cluster, origins of an origin group) is only as complete as the list
+    # that names its middle resources: a parent whose cluster list failed has no datastore operation at all.
+    $sweepViaDataset = @{ AvsDatastores = 'AvsClusters'; AvsPlacementPolicies = 'AvsClusters'; AfdOrigins = 'AfdOriginGroups'; AfdRoutes = 'AfdEndpoints' }
+
+    function Get-ScoutSweepParentCount {
+        param([Parameter(Mandatory)] [string] $Dataset)
+        if ($null -eq $sweepState.Index) {
+            $index = @{}
+            foreach ($operation in $sweepOperations) {
+                # `AvsDatastores.Clusters` and `MLModels.LatestVersion` are sub-operations of the dataset before the dot.
+                $family = ([string] $operation.Dataset -split '\.', 2)[0]
+                $parentKey = ''
+                if ($operation.PSObject.Properties['ParentId'] -and $operation.ParentId) { $parentKey = ([string] $operation.ParentId).ToLowerInvariant() }
+                elseif ($operation.PSObject.Properties['Uri'] -and $operation.Uri) { $parentKey = ([string] $operation.Uri).Split('?')[0].ToLowerInvariant() }
+                elseif ($operation.PSObject.Properties['SubscriptionId'] -and $operation.SubscriptionId) { $parentKey = "/subscriptions/$(([string] $operation.SubscriptionId).ToLowerInvariant())" }
+                if (-not $parentKey) { continue }
+                # A parent deleted after discovery was not asked about in any meaningful sense (#110).
+                if ([string] $operation.Status -eq 'ParentDeleted') { continue }
+                if (-not $index.ContainsKey($family)) { $index[$family] = @{} }
+                $bits = switch ([string] $operation.Status) {
+                    'Success'       { 1 }
+                    'Empty'         { 1 }
+                    'NotApplicable' { 4 }
+                    'NotAssessed'   { 4 }
+                    default         { 2 }
+                }
+                $previous = if ($index[$family].ContainsKey($parentKey)) { [int] $index[$family][$parentKey] } else { 0 }
+                $index[$family][$parentKey] = $previous -bor $bits
+            }
+            $sweepState.Index = $index
+        }
+        $asked = 0; $failed = 0; $notApplicable = 0
+        if ($sweepState.Index.ContainsKey($Dataset)) {
+            foreach ($bits in $sweepState.Index[$Dataset].Values) {
+                $asked++
+                if (([int] $bits -band 2) -ne 0) { $failed++ }
+                elseif (([int] $bits -band 4) -ne 0) { $notApplicable++ }
+            }
+        }
+        return [pscustomobject]@{ Asked = $asked; Answered = $asked - $failed - $notApplicable; Failed = $failed; NotApplicable = $notApplicable }
+    }
+
+    function Set-ScoutSweepCompleteness {
+        param(
+            [Parameter(Mandatory)] [string] $Key,
+            [Parameter(Mandatory)] [string] $Dataset
+        )
+        $own = Get-ScoutSweepParentCount -Dataset $Dataset
+        $viaAsked = 0; $viaUnread = 0
+        if ($sweepViaDataset.ContainsKey($Dataset)) {
+            $via = Get-ScoutSweepParentCount -Dataset $sweepViaDataset[$Dataset]
+            $viaAsked = $via.Asked
+            $viaUnread = $via.Failed + $via.NotApplicable
+        }
+        $unread = $own.Failed + $own.NotApplicable
+        $complete = ($own.Asked -gt 0) -and ($unread -eq 0) -and ($viaUnread -eq 0)
+        $reason = $null
+        if (-not $complete) {
+            if ($own.Asked -eq 0 -and $viaUnread -eq 0) {
+                # Word for word the default Invoke-Collect writes when no pass supplied the dataset ($notReadReason there), so the
+                # inverted path and the typed path produce the same collect.json.
+                $reason = 'This dataset was not read in this run: no request was made for it (the sweep did not run, or there was nothing of that kind to read).'
+            }
+            else {
+                $parts = [System.Collections.Generic.List[string]]::new()
+                if ($own.Asked -gt 0 -and $unread -gt 0) {
+                    $parts.Add("$Dataset was read for $($own.Answered) of $($own.Asked) parent(s); $($own.Failed) failed and $($own.NotApplicable) could not be read")
+                }
+                elseif ($own.Asked -gt 0) { $parts.Add("$Dataset was read for all $($own.Asked) parent(s) it was asked about") }
+                else { $parts.Add("$Dataset was not read for any parent") }
+                if ($viaUnread -gt 0) { $parts.Add("the list that names its children was not answered for $viaUnread of $viaAsked parent(s)") }
+                $reason = ($parts -join '; ') + '.'
+            }
+        }
+        $result["${Key}Complete"] = $complete
+        $result["${Key}Reason"] = $reason
+        [void] $sweepCompletenessRecords.Add([pscustomobject]@{
+                Key = $Key; Dataset = $Dataset; Measured = (Test-ScoutSweepMeasured $Dataset); Complete = $complete
+                Asked = $own.Asked; Answered = $own.Answered; Failed = $own.Failed; NotApplicable = $own.NotApplicable
+                ViaUnread = $viaUnread; Reason = $reason
+            })
+    }
     # Name / resource group / subscription for a parent that only has an id to go on: read them off
     # the parent's own row when it is in the inventory, else off the id itself.
     $summaryParentById = @{}
@@ -1452,6 +1588,7 @@ function ConvertFrom-ScoutInventory {
     # A feature the account never enabled is simply absent from the response (verified live), so
     # each switch reads $true only when the service said true -- see ConvertTo-ScoutFeatureFlag.
     $result['blobServicePropertiesMeasured'] = Test-ScoutSweepMeasured 'StorageBlobServiceProperties'
+    Set-ScoutSweepCompleteness -Key 'blobServiceProperties' -Dataset 'StorageBlobServiceProperties'
     $result['blobServiceProperties'] = @(
         Select-ByType 'AZSC/ARMChild/StorageBlobServiceProperties' | ForEach-Object {
             [pscustomobject]@{
@@ -1475,6 +1612,7 @@ function ConvertFrom-ScoutInventory {
     # The SMB strings are kept exactly as returned. $null is a real answer -- "every version,
     # channel-encryption algorithm and authentication method is allowed" -- not a missing one.
     $result['fileServicePropertiesMeasured'] = Test-ScoutSweepMeasured 'StorageFileServiceProperties'
+    Set-ScoutSweepCompleteness -Key 'fileServiceProperties' -Dataset 'StorageFileServiceProperties'
     $result['fileServiceProperties'] = @(
         Select-ByType 'AZSC/ARMChild/StorageFileServiceProperties' | ForEach-Object {
             [pscustomobject]@{
@@ -1497,6 +1635,7 @@ function ConvertFrom-ScoutInventory {
     # storageAccountAccessKey, storageAccountSubscriptionId and storageEndpoint; the collector
     # drops them before a row exists, and nothing here reads them.
     $result['sqlServerAuditingMeasured'] = Test-ScoutSweepMeasured 'SqlServerAuditing'
+    Set-ScoutSweepCompleteness -Key 'sqlServerAuditing' -Dataset 'SqlServerAuditing'
     $result['sqlServerAuditing'] = @(
         Select-ByType 'AZSC/ARMChild/SqlServerAuditing' | ForEach-Object {
             [pscustomobject]@{
@@ -1515,6 +1654,7 @@ function ConvertFrom-ScoutInventory {
     # Counts and booleans only. A group's partner servers are other servers' resource ids and are
     # never carried; the collector reduces them to partnerServerCount before the row exists.
     $result['sqlFailoverGroupsMeasured'] = Test-ScoutSweepMeasured 'SqlFailoverGroups'
+    Set-ScoutSweepCompleteness -Key 'sqlFailoverGroups' -Dataset 'SqlFailoverGroups'
     $failoverGroupsByServer = Group-ScoutChildRowByParent 'AZSC/ARMChild/SqlFailoverGroups'
     $failoverServers = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($checkedServer in (Get-ScoutSweepCheckedParent 'SqlFailoverGroups')) { [void] $failoverServers.Add($checkedServer) }
@@ -1544,6 +1684,7 @@ function ConvertFrom-ScoutInventory {
     # Seven settings off config/web. App settings and connection strings are not in the allow-
     # list; the health-check PATH is reduced to "is one set".
     $result['webAppConfigMeasured'] = Test-ScoutSweepMeasured 'WebAppConfig'
+    Set-ScoutSweepCompleteness -Key 'webAppConfig' -Dataset 'WebAppConfig'
     $result['webAppConfig'] = @(
         Select-ByType 'AZSC/ARMChild/WebAppConfig' | ForEach-Object {
             [pscustomobject]@{
@@ -1567,6 +1708,7 @@ function ConvertFrom-ScoutInventory {
     # Two GETs per site (ftp, scm) folded into one row per site. A policy whose GET returned no
     # row (404, denied) stays $null -- "unknown" -- rather than becoming "not allowed".
     $result['webAppBasicAuthMeasured'] = Test-ScoutSweepMeasured 'WebAppBasicAuth'
+    Set-ScoutSweepCompleteness -Key 'webAppBasicAuth' -Dataset 'WebAppBasicAuth'
     $basicAuthSites = [ordered]@{}
     foreach ($policyRow in @(Select-ByType 'AZSC/ARMChild/WebAppBasicAuth')) {
         $siteKey = ([string] (Get-ScoutProp $policyRow 'PARENTID')).ToLowerInvariant()
@@ -1599,6 +1741,7 @@ function ConvertFrom-ScoutInventory {
     # A boolean only. The pairing's partner namespace is another namespace's resource id and is
     # never carried; the collector keeps just the pairing's role and provisioning state.
     $result['eventHubGeoDrMeasured'] = Test-ScoutSweepMeasured 'EventHubGeoDr'
+    Set-ScoutSweepCompleteness -Key 'eventHubGeoDr' -Dataset 'EventHubGeoDr'
     $geoDrByNamespace = Group-ScoutChildRowByParent 'AZSC/ARMChild/EventHubGeoDr'
     $geoDrNamespaces = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($checkedNamespace in (Get-ScoutSweepCheckedParent 'EventHubGeoDr')) { [void] $geoDrNamespaces.Add($checkedNamespace) }
@@ -1621,6 +1764,7 @@ function ConvertFrom-ScoutInventory {
     # Access keys are never read (they come from a POST listKeys, not this GET). The linked
     # databases of a geo-replication group are counted, never listed.
     $result['redisEnterpriseDatabasesMeasured'] = Test-ScoutSweepMeasured 'RedisEnterpriseDatabases'
+    Set-ScoutSweepCompleteness -Key 'redisEnterpriseDatabases' -Dataset 'RedisEnterpriseDatabases'
     $result['redisEnterpriseDatabases'] = @(
         Select-ByType 'AZSC/ARMChild/RedisEnterpriseDatabases' | ForEach-Object {
             [pscustomobject]@{
@@ -1651,6 +1795,7 @@ function ConvertFrom-ScoutInventory {
     # worksheet uses), tiers data when it moves blobs, versions or snapshots to Cool, Cold or Archive, and
     # expires data when it deletes them. `premium` marks a premium block blob account, which has no tiers.
     $result['lifecyclePoliciesMeasured'] = Test-ScoutSweepMeasured 'StorageLifecyclePolicies'
+    Set-ScoutSweepCompleteness -Key 'lifecyclePolicies' -Dataset 'StorageLifecyclePolicies'
     $lifecycleByAccount = Group-ScoutChildRowByParent 'AZSC/ARMChild/StorageLifecyclePolicies'
     $lifecycleAccounts = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     # The account an operation answered for is its ParentId, or -- for an inventory banked before this dataset
@@ -1791,6 +1936,7 @@ function ConvertFrom-ScoutInventory {
     # cloud. The private cloud's own row supplies the strategy; a cluster whose private cloud is not
     # in the inventory is held to the floor of 3.
     $result['avsClustersMeasured'] = Test-ScoutSweepMeasured 'AvsClusters'
+    Set-ScoutSweepCompleteness -Key 'avsClusters' -Dataset 'AvsClusters'
     $result['avsClusters'] = @(
         Select-ByType 'AZSC/ARMChild/AvsClusters' | ForEach-Object {
             $identity = Get-ScoutAvsItemIdentity $_
@@ -1818,6 +1964,7 @@ function ConvertFrom-ScoutInventory {
     # -- datastores (external storage attached to a cluster) -----------------------------------
     # `kind` says which provider backs the datastore; the target resource id is never carried.
     $result['avsDatastoresMeasured'] = Test-ScoutSweepMeasured 'AvsDatastores'
+    Set-ScoutSweepCompleteness -Key 'avsDatastores' -Dataset 'AvsDatastores'
     $result['avsDatastores'] = @(
         Select-ByType 'AZSC/ARMChild/AvsDatastores' | ForEach-Object {
             $identity = Get-ScoutAvsItemIdentity $_
@@ -1838,6 +1985,7 @@ function ConvertFrom-ScoutInventory {
     # -- DRS placement policies -----------------------------------------------------------------
     # The policy's members (VM ids and host names) are reduced to counts before a row exists.
     $result['avsPlacementPoliciesMeasured'] = Test-ScoutSweepMeasured 'AvsPlacementPolicies'
+    Set-ScoutSweepCompleteness -Key 'avsPlacementPolicies' -Dataset 'AvsPlacementPolicies'
     $result['avsPlacementPolicies'] = @(
         Select-ByType 'AZSC/ARMChild/AvsPlacementPolicies' | ForEach-Object {
             $identity = Get-ScoutAvsItemIdentity $_
@@ -1862,6 +2010,7 @@ function ConvertFrom-ScoutInventory {
 
     # -- maintenances (platform maintenance the private cloud has pending or just had) -----------
     $result['avsMaintenancesMeasured'] = Test-ScoutSweepMeasured 'AvsMaintenances'
+    Set-ScoutSweepCompleteness -Key 'avsMaintenances' -Dataset 'AvsMaintenances'
     $result['avsMaintenances'] = @(
         Select-ByType 'AZSC/ARMChild/AvsMaintenances' | ForEach-Object {
             $identity = Get-ScoutAvsItemIdentity $_
@@ -1885,6 +2034,7 @@ function ConvertFrom-ScoutInventory {
     # the list response carries is dropped at the GET; only the type, state, HCX offer and the VRS
     # count survive.
     $result['avsAddonsMeasured'] = Test-ScoutSweepMeasured 'AvsAddons'
+    Set-ScoutSweepCompleteness -Key 'avsAddons' -Dataset 'AvsAddons'
     $result['avsAddons'] = @(
         New-ScoutAvsSummaryRow 'AvsAddons' {
             param($children)
@@ -1914,6 +2064,7 @@ function ConvertFrom-ScoutInventory {
     # Counts only. The peer circuit's id and authorization key never reach a row; `peerCircuitCount`
     # says how many connections name a peer circuit.
     $result['avsGlobalReachConnectionsMeasured'] = Test-ScoutSweepMeasured 'AvsGlobalReachConnections'
+    Set-ScoutSweepCompleteness -Key 'avsGlobalReachConnections' -Dataset 'AvsGlobalReachConnections'
     $result['avsGlobalReachConnections'] = @(
         New-ScoutAvsSummaryRow 'AvsGlobalReachConnections' {
             param($children)
@@ -1929,6 +2080,7 @@ function ConvertFrom-ScoutInventory {
     # -- ExpressRoute authorizations (the keys that let a virtual network or hub connect) -----------
     # A COUNT. The authorization key and id are never read into a row.
     $result['avsAuthorizationsMeasured'] = Test-ScoutSweepMeasured 'AvsAuthorizations'
+    Set-ScoutSweepCompleteness -Key 'avsAuthorizations' -Dataset 'AvsAuthorizations'
     $result['avsAuthorizations'] = @(
         New-ScoutAvsSummaryRow 'AvsAuthorizations' {
             param($children)
@@ -1941,6 +2093,7 @@ function ConvertFrom-ScoutInventory {
 
     # -- cloud links (to other private clouds) -------------------------------------------------------------
     $result['avsCloudLinksMeasured'] = Test-ScoutSweepMeasured 'AvsCloudLinks'
+    Set-ScoutSweepCompleteness -Key 'avsCloudLinks' -Dataset 'AvsCloudLinks'
     $result['avsCloudLinks'] = @(
         New-ScoutAvsSummaryRow 'AvsCloudLinks' {
             param($children)
@@ -1954,6 +2107,7 @@ function ConvertFrom-ScoutInventory {
     # -- NSX workload network: segments, DHCP, DNS, gateways ------------------------------------------------
     # Counts only -- no gateway address, DHCP range, server address, DNS IP or NSX path.
     $result['avsSegmentsMeasured'] = Test-ScoutSweepMeasured 'AvsSegments'
+    Set-ScoutSweepCompleteness -Key 'avsSegments' -Dataset 'AvsSegments'
     $result['avsSegments'] = @(
         New-ScoutAvsSummaryRow 'AvsSegments' {
             param($children)
@@ -1966,6 +2120,7 @@ function ConvertFrom-ScoutInventory {
         }
     )
     $result['avsDhcpConfigurationsMeasured'] = Test-ScoutSweepMeasured 'AvsDhcpConfigurations'
+    Set-ScoutSweepCompleteness -Key 'avsDhcpConfigurations' -Dataset 'AvsDhcpConfigurations'
     $result['avsDhcpConfigurations'] = @(
         New-ScoutAvsSummaryRow 'AvsDhcpConfigurations' {
             param($children)
@@ -1977,6 +2132,7 @@ function ConvertFrom-ScoutInventory {
         }
     )
     $result['avsDnsServicesMeasured'] = Test-ScoutSweepMeasured 'AvsDnsServices'
+    Set-ScoutSweepCompleteness -Key 'avsDnsServices' -Dataset 'AvsDnsServices'
     $result['avsDnsServices'] = @(
         New-ScoutAvsSummaryRow 'AvsDnsServices' {
             param($children)
@@ -1987,6 +2143,7 @@ function ConvertFrom-ScoutInventory {
         }
     )
     $result['avsGatewaysMeasured'] = Test-ScoutSweepMeasured 'AvsGateways'
+    Set-ScoutSweepCompleteness -Key 'avsGateways' -Dataset 'AvsGateways'
     $result['avsGateways'] = @(
         New-ScoutAvsSummaryRow 'AvsGateways' {
             param($children)
@@ -1996,6 +2153,7 @@ function ConvertFrom-ScoutInventory {
 
     # -- iSCSI paths -------------------------------------------------------------------------------------------
     $result['avsIscsiPathsMeasured'] = Test-ScoutSweepMeasured 'AvsIscsiPaths'
+    Set-ScoutSweepCompleteness -Key 'avsIscsiPaths' -Dataset 'AvsIscsiPaths'
     $result['avsIscsiPaths'] = @(
         New-ScoutAvsSummaryRow 'AvsIscsiPaths' {
             param($children)
@@ -2073,7 +2231,9 @@ function ConvertFrom-ScoutInventory {
     # whose list failed has originCount $null ("not measured"), never 0, so it cannot be reported as having
     # no origin.
     $result['afdOriginGroupsMeasured'] = Test-ScoutSweepMeasured 'AfdOriginGroups'
+    Set-ScoutSweepCompleteness -Key 'afdOriginGroups' -Dataset 'AfdOriginGroups'
     $result['afdOriginsMeasured'] = Test-ScoutSweepMeasured 'AfdOrigins'
+    Set-ScoutSweepCompleteness -Key 'afdOrigins' -Dataset 'AfdOrigins'
     $afdOriginsByGroup = @{}
     foreach ($afdOrigin in @(Select-ByType 'AZSC/ARMChild/AfdOrigins')) {
         $groupKey = ('{0}|{1}' -f [string] (Get-ScoutProp $afdOrigin 'PARENTID'), [string] (Get-ScoutProp $afdOrigin 'properties.originGroupName')).ToLowerInvariant()
@@ -2133,6 +2293,7 @@ function ConvertFrom-ScoutInventory {
         }
     )
     $result['afdEndpointsMeasured'] = Test-ScoutSweepMeasured 'AfdEndpoints'
+    Set-ScoutSweepCompleteness -Key 'afdEndpoints' -Dataset 'AfdEndpoints'
     $result['afdEndpoints'] = @(
         Select-ByType 'AZSC/ARMChild/AfdEndpoints' | ForEach-Object {
             New-ScoutDepthItemRow -Row $_ -IdKey 'profileId' -NameKey 'profileName' -Own ([ordered]@{
@@ -2143,6 +2304,7 @@ function ConvertFrom-ScoutInventory {
         }
     )
     $result['afdRoutesMeasured'] = Test-ScoutSweepMeasured 'AfdRoutes'
+    Set-ScoutSweepCompleteness -Key 'afdRoutes' -Dataset 'AfdRoutes'
     $result['afdRoutes'] = @(
         Select-ByType 'AZSC/ARMChild/AfdRoutes' | ForEach-Object {
             $supportsHttp = ConvertTo-ScoutBool (Get-ScoutProp $_ 'properties.supportsHttp')
@@ -2170,6 +2332,7 @@ function ConvertFrom-ScoutInventory {
         }
     )
     $result['afdCustomDomainsMeasured'] = Test-ScoutSweepMeasured 'AfdCustomDomains'
+    Set-ScoutSweepCompleteness -Key 'afdCustomDomains' -Dataset 'AfdCustomDomains'
     $result['afdCustomDomains'] = @(
         Select-ByType 'AZSC/ARMChild/AfdCustomDomains' | ForEach-Object {
             $minimumTls = ConvertTo-ScoutNullableString (Get-ScoutProp $_ 'properties.tlsSettings.minimumTlsVersion')
@@ -2188,6 +2351,7 @@ function ConvertFrom-ScoutInventory {
         }
     )
     $result['afdSecurityPoliciesMeasured'] = Test-ScoutSweepMeasured 'AfdSecurityPolicies'
+    Set-ScoutSweepCompleteness -Key 'afdSecurityPolicies' -Dataset 'AfdSecurityPolicies'
     $result['afdSecurityPolicies'] = @(
         Select-ByType 'AZSC/ARMChild/AfdSecurityPolicies' | ForEach-Object {
             New-ScoutDepthItemRow -Row $_ -IdKey 'profileId' -NameKey 'profileName' -Own ([ordered]@{
@@ -2208,6 +2372,7 @@ function ConvertFrom-ScoutInventory {
         return ([string] $DatabaseId -replace '(?i)/databases/[^/]+$', '').ToLowerInvariant()
     }
     $result['sqlBackupShortTermMeasured'] = Test-ScoutSweepMeasured 'SqlDatabaseBackupShortTerm'
+    Set-ScoutSweepCompleteness -Key 'sqlBackupShortTerm' -Dataset 'SqlDatabaseBackupShortTerm'
     $result['sqlBackupShortTerm'] = @(
         Select-ByType 'AZSC/ARMChild/SqlDatabaseBackupShortTerm' | ForEach-Object {
             $retentionDays = ConvertTo-ScoutInt (Get-ScoutProp $_ 'properties.retentionDays')
@@ -2222,6 +2387,7 @@ function ConvertFrom-ScoutInventory {
         }
     )
     $result['sqlBackupLongTermMeasured'] = Test-ScoutSweepMeasured 'SqlDatabaseBackupLongTerm'
+    Set-ScoutSweepCompleteness -Key 'sqlBackupLongTerm' -Dataset 'SqlDatabaseBackupLongTerm'
     $result['sqlBackupLongTerm'] = @(
         Select-ByType 'AZSC/ARMChild/SqlDatabaseBackupLongTerm' | ForEach-Object {
             $weekly = ConvertTo-ScoutNullableString (Get-ScoutProp $_ 'properties.weeklyRetention')
@@ -2240,6 +2406,7 @@ function ConvertFrom-ScoutInventory {
         }
     )
     $result['sqlTdeMeasured'] = Test-ScoutSweepMeasured 'SqlDatabaseTde'
+    Set-ScoutSweepCompleteness -Key 'sqlTde' -Dataset 'SqlDatabaseTde'
     $result['sqlTde'] = @(
         Select-ByType 'AZSC/ARMChild/SqlDatabaseTde' | ForEach-Object {
             $state = ConvertTo-ScoutNullableString (Get-ScoutProp $_ 'properties.state')
@@ -2254,6 +2421,7 @@ function ConvertFrom-ScoutInventory {
     # One row per server whose rule list answered. The addresses never reach a row: the sweep reduced each rule to
     # three booleans, and these are the counts of them.
     $result['sqlFirewallRulesMeasured'] = Test-ScoutSweepMeasured 'SqlServerFirewallRules'
+    Set-ScoutSweepCompleteness -Key 'sqlFirewallRules' -Dataset 'SqlServerFirewallRules'
     $result['sqlFirewallRules'] = @(
         New-ScoutDepthSummaryRow -Dataset 'SqlServerFirewallRules' -IdKey 'sqlServerId' -NameKey 'name' -Shape {
             param($children)
@@ -2268,6 +2436,7 @@ function ConvertFrom-ScoutInventory {
         }
     )
     $result['sqlEncryptionProtectorMeasured'] = Test-ScoutSweepMeasured 'SqlServerEncryptionProtector'
+    Set-ScoutSweepCompleteness -Key 'sqlEncryptionProtector' -Dataset 'SqlServerEncryptionProtector'
     $result['sqlEncryptionProtector'] = @(
         Select-ByType 'AZSC/ARMChild/SqlServerEncryptionProtector' | ForEach-Object {
             $keyType = ConvertTo-ScoutNullableString (Get-ScoutProp $_ 'properties.serverKeyType')
@@ -2279,6 +2448,7 @@ function ConvertFrom-ScoutInventory {
         }
     )
     $result['sqlSecurityAlertPoliciesMeasured'] = Test-ScoutSweepMeasured 'SqlServerSecurityAlertPolicies'
+    Set-ScoutSweepCompleteness -Key 'sqlSecurityAlertPolicies' -Dataset 'SqlServerSecurityAlertPolicies'
     $result['sqlSecurityAlertPolicies'] = @(
         Select-ByType 'AZSC/ARMChild/SqlServerSecurityAlertPolicies' | ForEach-Object {
             $state = ConvertTo-ScoutNullableString (Get-ScoutProp $_ 'properties.state')
@@ -2295,6 +2465,7 @@ function ConvertFrom-ScoutInventory {
 
     # -- Azure Local clusters ----------------------------------------------------------------------------------------
     $result['azureLocalUpdateSummariesMeasured'] = Test-ScoutSweepMeasured 'AzureLocalUpdateSummaries'
+    Set-ScoutSweepCompleteness -Key 'azureLocalUpdateSummaries' -Dataset 'AzureLocalUpdateSummaries'
     $result['azureLocalUpdateSummaries'] = @(
         Select-ByType 'AZSC/ARMChild/AzureLocalUpdateSummaries' | ForEach-Object {
             $state = ConvertTo-ScoutNullableString (Get-ScoutProp $_ 'properties.state')
@@ -2314,6 +2485,7 @@ function ConvertFrom-ScoutInventory {
         }
     )
     $result['azureLocalSecuritySettingsMeasured'] = Test-ScoutSweepMeasured 'AzureLocalSecuritySettings'
+    Set-ScoutSweepCompleteness -Key 'azureLocalSecuritySettings' -Dataset 'AzureLocalSecuritySettings'
     $result['azureLocalSecuritySettings'] = @(
         Select-ByType 'AZSC/ARMChild/AzureLocalSecuritySettings' | ForEach-Object {
             $securedCore = ConvertTo-ScoutNullableString (Get-ScoutProp $_ 'properties.securedCoreComplianceAssignment')
@@ -2338,6 +2510,7 @@ function ConvertFrom-ScoutInventory {
         }
     )
     $result['azureLocalArcSettingsMeasured'] = Test-ScoutSweepMeasured 'AzureLocalArcSettings'
+    Set-ScoutSweepCompleteness -Key 'azureLocalArcSettings' -Dataset 'AzureLocalArcSettings'
     $result['azureLocalArcSettings'] = @(
         Select-ByType 'AZSC/ARMChild/AzureLocalArcSettings' | ForEach-Object {
             $nodes = ConvertTo-ScoutInt (Get-ScoutProp $_ 'properties.nodeCount')
@@ -2364,6 +2537,7 @@ function ConvertFrom-ScoutInventory {
             @{ Dataset = 'ServiceBusNetworkRuleSets'; Key = 'serviceBusNetworkRuleSets' }
         )) {
         $result["$($messaging.Key)Measured"] = Test-ScoutSweepMeasured $messaging.Dataset
+        Set-ScoutSweepCompleteness -Key $messaging.Key -Dataset $messaging.Dataset
         $result[$messaging.Key] = @(
             Select-ByType "AZSC/ARMChild/$($messaging.Dataset)" | ForEach-Object {
                 $defaultAction = ConvertTo-ScoutNullableString (Get-ScoutProp $_ 'properties.defaultAction')
@@ -2384,6 +2558,7 @@ function ConvertFrom-ScoutInventory {
             @{ Dataset = 'ServiceBusAuthorizationRules'; Key = 'serviceBusAuthorization' }
         )) {
         $result["$($messaging.Key)Measured"] = Test-ScoutSweepMeasured $messaging.Dataset
+        Set-ScoutSweepCompleteness -Key $messaging.Key -Dataset $messaging.Dataset
         $result[$messaging.Key] = @(
             New-ScoutDepthSummaryRow -Dataset $messaging.Dataset -IdKey 'namespaceId' -NameKey 'name' -Shape {
                 param($children)
@@ -2399,6 +2574,7 @@ function ConvertFrom-ScoutInventory {
         )
     }
     $result['eventHubEntitiesMeasured'] = Test-ScoutSweepMeasured 'EventHubEntities'
+    Set-ScoutSweepCompleteness -Key 'eventHubEntities' -Dataset 'EventHubEntities'
     $result['eventHubEntities'] = @(
         Select-ByType 'AZSC/ARMChild/EventHubEntities' | ForEach-Object {
             New-ScoutDepthItemRow -Row $_ -IdKey 'namespaceId' -NameKey 'namespaceName' -Own ([ordered]@{
@@ -2414,6 +2590,7 @@ function ConvertFrom-ScoutInventory {
         }
     )
     $result['serviceBusQueuesMeasured'] = Test-ScoutSweepMeasured 'ServiceBusQueues'
+    Set-ScoutSweepCompleteness -Key 'serviceBusQueues' -Dataset 'ServiceBusQueues'
     $result['serviceBusQueues'] = @(
         Select-ByType 'AZSC/ARMChild/ServiceBusQueues' | ForEach-Object {
             New-ScoutDepthItemRow -Row $_ -IdKey 'namespaceId' -NameKey 'namespaceName' -Own ([ordered]@{
@@ -2433,6 +2610,7 @@ function ConvertFrom-ScoutInventory {
         }
     )
     $result['serviceBusTopicsMeasured'] = Test-ScoutSweepMeasured 'ServiceBusTopics'
+    Set-ScoutSweepCompleteness -Key 'serviceBusTopics' -Dataset 'ServiceBusTopics'
     $result['serviceBusTopics'] = @(
         Select-ByType 'AZSC/ARMChild/ServiceBusTopics' | ForEach-Object {
             New-ScoutDepthItemRow -Row $_ -IdKey 'namespaceId' -NameKey 'namespaceName' -Own ([ordered]@{
@@ -2452,6 +2630,7 @@ function ConvertFrom-ScoutInventory {
     # own code has it off and is not thereby unprotected, which is why the rule that reads this is evidence, not a
     # finding.
     $result['webAppAuthMeasured'] = Test-ScoutSweepMeasured 'WebAppAuth'
+    Set-ScoutSweepCompleteness -Key 'webAppAuth' -Dataset 'WebAppAuth'
     $result['webAppAuth'] = @(
         Select-ByType 'AZSC/ARMChild/WebAppAuth' | ForEach-Object {
             New-ScoutDepthItemRow -Row $_ -IdKey 'webAppId' -NameKey 'name' -Own ([ordered]@{
@@ -2470,6 +2649,7 @@ function ConvertFrom-ScoutInventory {
     # Summaries per service whose list answered. The global policy document is never carried -- the sweep scanned
     # it for three element names and kept three booleans -- and a named value's value is never read, secret or not.
     $result['apimGlobalPolicyMeasured'] = Test-ScoutSweepMeasured 'ApimGlobalPolicy'
+    Set-ScoutSweepCompleteness -Key 'apimGlobalPolicy' -Dataset 'ApimGlobalPolicy'
     $result['apimGlobalPolicy'] = @(
         New-ScoutDepthSummaryRow -Dataset 'ApimGlobalPolicy' -IdKey 'apimServiceId' -NameKey 'name' -Shape {
             param($children)
@@ -2482,6 +2662,7 @@ function ConvertFrom-ScoutInventory {
         }
     )
     $result['apimApisMeasured'] = Test-ScoutSweepMeasured 'ApimApis'
+    Set-ScoutSweepCompleteness -Key 'apimApis' -Dataset 'ApimApis'
     $result['apimApis'] = @(
         New-ScoutDepthSummaryRow -Dataset 'ApimApis' -IdKey 'apimServiceId' -NameKey 'name' -Shape {
             param($children)
@@ -2494,6 +2675,7 @@ function ConvertFrom-ScoutInventory {
         }
     )
     $result['apimNamedValuesMeasured'] = Test-ScoutSweepMeasured 'ApimNamedValues'
+    Set-ScoutSweepCompleteness -Key 'apimNamedValues' -Dataset 'ApimNamedValues'
     $result['apimNamedValues'] = @(
         New-ScoutDepthSummaryRow -Dataset 'ApimNamedValues' -IdKey 'apimServiceId' -NameKey 'name' -Shape {
             param($children)
@@ -4871,6 +5053,17 @@ function ConvertFrom-ScoutInventory {
         }
     )
 
+    # ---- REST-fed per-subscription datasets (issue #104) --------------------------------------------
+    # Get-ScoutApiResources reads these with one GET per subscription and leaves a field $null when the GET failed
+    # -- the same value as "this subscription has none". Get-ScoutRawInventory records every GET as a source
+    # operation (Dataset = the field name, ParentId = the subscription), so the same Complete/Reason contract the ARM
+    # child sweep uses says whether EVERY subscription answered. Without it a failed Advisor-score read looks like a
+    # subscription with no score and ADVISOR-SC-01 passes.
+    Set-ScoutSweepCompleteness -Key 'advisorScores' -Dataset 'AdvisorScore'
+    Set-ScoutSweepCompleteness -Key 'arcSites' -Dataset 'ArcSites'
+    Set-ScoutSweepCompleteness -Key 'policyDefinitions' -Dataset 'PolicyDefinitions'
+    Set-ScoutSweepCompleteness -Key 'policySetDefinitions' -Dataset 'PolicySetDefinitions'
+
     # ---- Management plumbing (AB#7110, Story AB#7059, Feature AB#7069, Epic AB#7099) --------------
     # Mirrors Invoke-Collect.ps1's advisorScores/automationAccounts/recoveryVaultBackupPolicies/
     # lighthouseDelegations.
@@ -5111,5 +5304,7 @@ function ConvertFrom-ScoutInventory {
             }
         }
     )
+    # Issue #104: one record per sweep dataset (parents asked / answered / failed) for collection health.
+    $result['sweepCompleteness'] = @($sweepCompletenessRecords)
     return $result
 }

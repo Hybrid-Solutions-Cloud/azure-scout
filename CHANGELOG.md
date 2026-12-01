@@ -16,8 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   client timeout is not retried again by the fetch loop.
 - **Premium general-purpose storage accounts were asked for files, queues and tables (#108).** A `Storage` or
   `StorageV2` account on a Premium SKU holds page blobs only; it is now asked about blob containers only. Any
-  other `FeatureNotSupportedForAccount` answer from a storage list is recorded as `NotApplicable` instead of a
-  failure and a warning.
+  other `FeatureNotSupportedForAccount` answer from a storage list is recorded as an answered `Empty` list instead
+  of a failure and a warning, so it does not make the dataset incomplete.
 - **Per-workspace reads ran one at a time.** Log Analytics linked services, saved searches and tables, Sentinel
   data connectors, Application Insights proactive detection and AVD applications join the per-parent parallel
   batch (about 20 minutes one at a time on a 211-workspace estate). The Sentinel ingestion query (a 30-day
@@ -32,8 +32,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   datasets were empty. The sweep now detects the cmdlets once, warns once naming the missing modules, and reads
   the same data read-only through ARM REST (`Invoke-AzRestMethod`). The misleading "a test stand-in" verbose
   message now says when a module is simply not installed.
-- **Expected answers recorded as failures.** An Azure VMware Solution private cloud without iSCSI multipath, and
-  a parent resource deleted between discovery and the child read (404 naming the parent), are `NotApplicable`.
+- **Expected answers recorded as failures.** An Azure VMware Solution private cloud without iSCSI multipath is an
+  answered `Empty` list. A parent resource deleted between discovery and the child read (404 naming the parent)
+  gets the new operation status `ParentDeleted`, which the completeness counts (#104) and diagnostic coverage
+  leave out: it is neither answered nor unread.
 
 ## [3.18.21] - 2026-11-26 - assessment-only runs collect the same data as combined runs
 

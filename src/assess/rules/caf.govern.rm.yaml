@@ -27,7 +27,7 @@ rules:
     # efficiently govern policies, access, and spending." Same query as CAF-RES-02 (the tenant root
     # group alone is one row, so more than one means a hierarchy was built).
     query: "$.governance.managementGroups[*]"
-    assert: { type: countGreaterThan, value: 1 }
+    assert: { type: countGreaterThan, value: 1, gate: "$.governance.managementGroupsAvailable" }
     remediation: "Build a management-group hierarchy (Platform / Landing zones / Sandbox / Decommissioned per the Azure landing zone archetype) and place subscriptions under it so policy and access inherit."
     manual: false
 

@@ -60,6 +60,6 @@ rules:
     # row shape and data-availability gate as CGOV-SC-04: no plan rows collected at all reads
     # NotAssessed, never a Fail.
     query: "$.security.defenderPlans[?(@.name =~ /^ai$/i && @.properties.pricingTier == 'Standard')]"
-    assert: { type: exists, gate: "$.security.defenderPlans[*]" }
+    assert: { type: exists, gate: "$.security.defenderPlans[*]", completeGate: "$.security.defenderPlansComplete" }
     remediation: "Enable the Defender for AI Services plan on subscriptions that host Azure OpenAI / Foundry resources, and route its alerts to the security owner."
     manual: false

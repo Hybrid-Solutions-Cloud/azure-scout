@@ -586,6 +586,54 @@ param($Root) @() }
         @($shaped.virtualNetworks).Count | Should -Be 0
     }
 
+    It 'records every per-subscription REST read as a source operation, so a failed read is not "none" (issue #104)' {
+        function Get-ScoutApiResources {
+            [Diagnostics.CodeAnalysis.SuppressMessage('PSReviewUnusedParameter', '', Justification = 'Mock/shadow function declares the real cmdlet signature for offline binding.')]
+            [Diagnostics.CodeAnalysis.SuppressMessage('PSUseSingularNouns', '', Justification = 'Name matches the real collector/API noun.')]
+            param([object[]] $Subscriptions, [string] $AzureEnvironment, [switch] $SkipPolicy, [switch] $DefinitionsOnly, [switch] $SkipManagedIdentities, [switch] $IncludeAdvisorScore)
+            @(
+                [pscustomobject]@{ Subscription = 'sub-1'; AdvisorScore = @([pscustomobject]@{ name = 'Cost' }); PolicyDefinitions = @(); PolicySetDefinitions = $null
+                    FieldStatus = [pscustomobject]@{ AdvisorScore = 'Answered'; PolicyDefinitions = 'Answered'; PolicySetDefinitions = 'Failed' } }
+            )
+        }
+
+        $result = Get-ScoutRawInventory
+        $operations = @($result.SourceOperations | Where-Object { $_.PSObject.Properties['ParentId'] -and $_.ParentId -eq '/subscriptions/sub-1' })
+        @($operations | Where-Object Dataset -eq 'AdvisorScore')[0].Status | Should -Be 'Success'
+        @($operations | Where-Object Dataset -eq 'PolicyDefinitions')[0].Status | Should -Be 'Empty' -Because 'an answered empty list is an answer'
+        $failed = @($operations | Where-Object Dataset -eq 'PolicySetDefinitions')[0]
+        $failed.Status | Should -Be 'Failed' -Because 'a $null field with a Failed status is not a subscription that has none'
+
+        # ... and the shaper turns those operations into the Complete flag the Advisor-score rule gates on
+        $shaped = ConvertFrom-ScoutInventory -Resources $result.Resources -ResourceContainers $result.ResourceContainers -SourceOperations $result.SourceOperations
+        $shaped['advisorScoresComplete'] | Should -BeTrue
+        $shaped['policyDefinitionsComplete'] | Should -BeTrue
+        $shaped['policySetDefinitionsComplete'] | Should -BeFalse
+    }
+
+    It 'turns a governance dataset read in part into a Partial collection-health row with counts (issue #104)' {
+        function Get-ScoutGovernanceDataset {
+            [Diagnostics.CodeAnalysis.SuppressMessage('PSReviewUnusedParameter', '', Justification = 'Mock/shadow function declares the real cmdlet signature for offline binding.')]
+            param([object[]] $Subscriptions, [string] $ManagementGroupId)
+            $null = $Subscriptions, $ManagementGroupId
+            [pscustomobject]@{
+                roleAssignments = @(); roleDefinitions = @(); policyAssignments = @(); budgets = @(); resourceLocks = @()
+                budgetsAvailable = $false
+                completeness = @(
+                    [pscustomobject]@{ Label = 'Budgets'; Asked = 3; Answered = 2; Failed = 1; Available = $false; Reason = 'Budgets was read for 2 of 3 subscription(s); 1 did not answer (HTTP 403). Checks that need the whole set read Not assessed.' }
+                    [pscustomobject]@{ Label = 'Resource locks'; Asked = 3; Answered = 3; Failed = 0; Available = $true; Reason = $null }
+                )
+            }
+        }
+
+        $result = Get-ScoutRawInventory
+        $rows = @($result.CollectionHealth | Where-Object { $_.Status -eq 'Partial' })
+        $rows.Count | Should -Be 1 -Because 'only the dataset that was read in part is a row'
+        $rows[0].Dataset | Should -Be 'Budgets'
+        ($rows[0].ScopesAsked, $rows[0].ScopesAnswered, $rows[0].ScopesFailed) | Should -Be @(3, 2, 1)
+        @($rows[0].Collectors).Count | Should -Be 0 -Because 'a Partial governance row must not poison any collector'
+    }
+
     It 'appends operational enrichment only when explicitly requested' {
         $script:operationalInputs = @()
         function Get-ScoutOperationalCollectorEnrichment {

@@ -84,7 +84,7 @@ rules:
       mode: "leftOnly"
       leftLabel: "Event Hubs namespace without geo-DR pairing"
       rightLabel: "geo-replicated namespace"
-    assert: { type: countEquals, value: 0, gate: "$.domains.integration.eventHubGeoDrMeasured" }
+    assert: { type: countEquals, value: 0, gate: "$.domains.integration.eventHubGeoDrMeasured", completeGate: "$.domains.integration.eventHubGeoDrComplete" }
     remediation: "WAF-ANALYTICS-RE-07. The namespaces listed have neither a geo-disaster-recovery pairing nor geo-replication. Use geo-replication on Premium and Dedicated namespaces or geo-DR pairing with an alias on Standard and Premium, and test the failover. A Basic-tier namespace supports neither and needs a tier change first."
     manual: false
   # namespaces attached with skuName, capacity, maxThroughputUnits and autoInflateEnabled; whether they suit the load is judgement [EH-RE-C, EH-RE-R]
@@ -279,7 +279,7 @@ rules:
     title: "WAF-ANALYTICS-SE-14. Event Hubs namespaces send diagnostic logs to Log Analytics"
     severity: medium
     query: "$.opsPosture.diagnosticCoverage[?(@.type == 'microsoft.eventhub/namespaces' && @.coveragePct < 100)]"
-    assert: { type: countEquals, value: 0, gate: "$.opsPosture.diagnosticCoverage[?(@.type == 'microsoft.eventhub/namespaces')]" }
+    assert: { type: countEquals, value: 0, gate: "$.opsPosture.diagnosticCoverage[?(@.type == 'microsoft.eventhub/namespaces')]", completeGate: "$.opsPosture.diagnosticCoverage[?(@.type == 'microsoft.eventhub/namespaces' && @.complete == true)]" }
     remediation: "WAF-ANALYTICS-SE-14. Some namespaces have no diagnostic setting. Send logs to Log Analytics and add the Sentinel connector for threat detection."
     manual: false
   # secret handling, not ARM [EH-SE-R]
@@ -319,7 +319,7 @@ rules:
     title: "WAF-ANALYTICS-SE-19. Log Analytics workspaces send their own diagnostic and query-audit logs to a destination"
     severity: medium
     query: "$.opsPosture.diagnosticCoverage[?(@.type == 'microsoft.operationalinsights/workspaces' && @.coveragePct < 100)]"
-    assert: { type: countEquals, value: 0, gate: "$.opsPosture.diagnosticCoverage[?(@.type == 'microsoft.operationalinsights/workspaces')]" }
+    assert: { type: countEquals, value: 0, gate: "$.opsPosture.diagnosticCoverage[?(@.type == 'microsoft.operationalinsights/workspaces')]", completeGate: "$.opsPosture.diagnosticCoverage[?(@.type == 'microsoft.operationalinsights/workspaces' && @.complete == true)]" }
     remediation: "WAF-ANALYTICS-SE-19. Some workspaces send no diagnostic data of their own, so query audit logs are not kept. Enable query auditing and review it in Workspace Insights."
     manual: false
   # data-export rules and transformations are not collected [LA-SE-R]
@@ -479,7 +479,7 @@ rules:
     title: "WAF-ANALYTICS-OE-03. Databricks diagnostic settings send platform, audit and cluster logs to Log Analytics with alert rules"
     severity: high
     query: "$.opsPosture.diagnosticCoverage[?(@.type == 'microsoft.databricks/workspaces' && @.coveragePct < 100)]"
-    assert: { type: countEquals, value: 0, gate: "$.opsPosture.diagnosticCoverage[?(@.type == 'microsoft.databricks/workspaces')]" }
+    assert: { type: countEquals, value: 0, gate: "$.opsPosture.diagnosticCoverage[?(@.type == 'microsoft.databricks/workspaces')]", completeGate: "$.opsPosture.diagnosticCoverage[?(@.type == 'microsoft.databricks/workspaces' && @.complete == true)]" }
     remediation: "WAF-ANALYTICS-OE-03. Some Databricks workspaces have no diagnostic setting. Turn on all log categories to a workspace and alert on cluster failures, job errors and capacity limits. Only the presence of a diagnostic setting is read; which categories it carries and the alert rules are not collected, so confirm those by hand."
     manual: false
   # data-plane practice [DBX-OE-R]

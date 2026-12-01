@@ -1137,7 +1137,7 @@ Describe 'Get-ScoutArmChildResource - storage child lists (#107, #108)' {
         $script:ArmCalls.Count | Should -Be 0
     }
 
-    It 'records FeatureNotSupportedForAccount as NotApplicable, without a warning or failed health' {
+    It 'records FeatureNotSupportedForAccount as an answered empty list, without a warning or failed health' {
         function global:Invoke-AzRestMethod {
             param([string]$Path, [string]$Method, [Parameter(ValueFromRemainingArguments)]$Rest)
             $null = $Path, $Method, $Rest
@@ -1153,7 +1153,7 @@ Describe 'Get-ScoutArmChildResource - storage child lists (#107, #108)' {
         $rows.Count | Should -Be 0
         @($warned).Count | Should -Be 0
         @($health).Count | Should -Be 0
-        $operations[0].Status | Should -Be 'NotApplicable'
+        $operations[0].Status | Should -Be 'Empty'
     }
 
     It 'keeps the whole child on storage list rows, one per account, with the parent id on each operation' {
@@ -1228,7 +1228,7 @@ Describe 'Get-ScoutArmChildResource - expected answers and per-workspace batch' 
         $operations[0].Status | Should -Be 'NotApplicable'
     }
 
-    It 'records an AVS private cloud without iSCSI multipath as not applicable' {
+    It 'records an AVS private cloud without iSCSI multipath as an answered empty list' {
         function global:Invoke-AzRestMethod {
             param([string]$Path, [string]$Method, [Parameter(ValueFromRemainingArguments)]$Rest)
             $null = $Method, $Rest
@@ -1243,10 +1243,10 @@ Describe 'Get-ScoutArmChildResource - expected answers and per-workspace batch' 
         $null = Get-ScoutArmChildResource -Resources @($parent) -Dataset AvsIscsiPaths -CollectionHealth $health -SourceOperations $operations -WarningVariable warned -WarningAction SilentlyContinue
         @($warned).Count | Should -Be 0
         @($health).Count | Should -Be 0
-        $operations[0].Status | Should -Be 'NotApplicable'
+        $operations[0].Status | Should -Be 'Empty'
     }
 
-    It 'records a parent deleted after discovery as not applicable, not a failure' {
+    It 'records a parent deleted after discovery as ParentDeleted, not a failure' {
         function global:Invoke-AzRestMethod {
             param([string]$Path, [string]$Method, [Parameter(ValueFromRemainingArguments)]$Rest)
             $null = $Path, $Method, $Rest
@@ -1259,7 +1259,7 @@ Describe 'Get-ScoutArmChildResource - expected answers and per-workspace batch' 
         $rows.Count | Should -Be 0
         @($warned).Count | Should -Be 0
         @($health).Count | Should -Be 0
-        $operations[0].Status | Should -Be 'NotApplicable'
+        $operations[0].Status | Should -Be 'ParentDeleted'
     }
 
     It 'still fails a 404 that does not name the parent' {

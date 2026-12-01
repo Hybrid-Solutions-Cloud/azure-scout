@@ -27,7 +27,7 @@ rules:
     # that names no assignment is not listed. The regulatory-standards half stays a review: Defender for Cloud's
     # regulatory compliance is not scored here.
     query: "$.domains.hybrid.azureLocalSecuritySettings[?(@.driftControlEnforced == false)]"
-    assert: { type: countEquals, value: 0, gate: "$.domains.hybrid.azureLocalSecuritySettingsMeasured" }
+    assert: { type: countEquals, value: 0, gate: "$.domains.hybrid.azureLocalSecuritySettingsMeasured", completeGate: "$.domains.hybrid.azureLocalSecuritySettingsComplete" }
     remediation: "WAF-AZLOCAL-SE-01. The clusters listed audit their security baseline instead of enforcing it: at least one of the secured core, WDAC and SMB encryption assignments is Audit, so a setting that drifts is reported and not corrected. Set the assignments to ApplyAndAutoCorrect (drift control) on each cluster. The regulatory standards half of this item is not scored -- review the Defender for Cloud regulatory compliance dashboard."
     manual: false
 

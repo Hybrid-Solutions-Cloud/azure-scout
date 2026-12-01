@@ -99,7 +99,7 @@ rules:
     title: "WAF-ORA-SE-02. Microsoft Defender for Servers is enabled"
     severity: high
     query: "$.security.defenderPlans[?(@.name == 'VirtualMachines' && @.properties.pricingTier != 'Standard')]"
-    assert: { type: countEquals, value: 0, gate: "$.discovery.Resources[?(@.Type =~ /^microsoft.compute.virtualmachines$/i && @.Properties.storageProfile.imageReference.publisher =~ /^oracle$/i)]" }
+    assert: { type: countEquals, value: 0, gate: "$.discovery.Resources[?(@.Type =~ /^microsoft.compute.virtualmachines$/i && @.Properties.storageProfile.imageReference.publisher =~ /^oracle$/i)]", completeGate: "$.security.defenderPlansComplete" }
     remediation: "WAF-ORA-SE-02. Defender for Servers is not on the Standard tier in the subscriptions listed. Enable it for subscriptions that host Oracle virtual machines to get OS configuration checks, missing-update detection, endpoint protection recommendations, vulnerability assessment and threat detection. (Checked per subscription, not per VM.)"
     manual: false
   - id: WAF-ORA-SE-03

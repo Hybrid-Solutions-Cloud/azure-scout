@@ -269,7 +269,7 @@ rules:
     title: "WAF-SUS-CO-09. Storage tiers follow access patterns, and stale or duplicated data is removed on purpose"
     severity: low
     query: "$.domains.storage.lifecyclePolicies[?(@.tieringRuleCount == 0 && @.deleteRuleCount == 0)]"
-    assert: { type: countEquals, value: 0, gate: "$.domains.storage.lifecyclePoliciesMeasured" }
+    assert: { type: countEquals, value: 0, gate: "$.domains.storage.lifecyclePoliciesMeasured", completeGate: "$.domains.storage.lifecyclePoliciesComplete" }
     remediation: "WAF-SUS-CO-09. The storage accounts listed have no enabled lifecycle rule that moves data to a cooler tier or deletes it, so data stays on the hottest tier and stale data is kept until someone removes it. Add rules that tier and expire blobs by age or last access. Whether datasets are duplicated across services, and whether backup retention is reviewed, are not collected: confirm those by hand."
     manual: false
   - id: WAF-SUS-CO-10
