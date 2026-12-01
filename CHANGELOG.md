@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [3.18.24] - 2026-11-30 - the subscription-details step says what it is doing
+## [3.18.24] - 2026-11-30 - clearer run messages, and a resource deleted mid-run is not a failure
 
 ### Changed
 
@@ -18,6 +18,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   hold; it is not a repeat of discovery, and it does not re-read what the governance step reads (policy
   assignments): it reads the per-assignment compliance summary and custom definitions. The code comment that
   said otherwise is corrected.
+- **"Unavailable datasets" counted everything.** The extraction summary gave one number for every
+  collection-health note, so a run whose notes were 86% "not applicable" (resource types with no detail API,
+  NICs on stopped VMs) reported 9,195 unavailable datasets. The line is now `Collection gaps: N not read;
+  N partly read; N not applicable or not assessed`, with the details in `collection-health.json`.
+
+### Fixed
+
+- **A resource deleted between discovery and its detail read counted as a failure.** On a busy tenant over 300
+  provider-detail reads answered 404 ResourceNotFound for resources that no longer existed (short-lived
+  Databricks public IPs and similar), each recorded as Unavailable. Operational enrichment now records them as
+  not assessed, "deleted after discovery", without a warning.
 
 ## [3.18.23] - 2026-11-30 - a permission you do not hold is not a failure, and unread data never reads as good news
 

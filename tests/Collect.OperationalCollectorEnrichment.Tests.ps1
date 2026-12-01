@@ -300,6 +300,34 @@ Describe 'Get-ScoutOperationalCollectorEnrichment' {
         $providerHealth[0].ResourceIds | Should -Contain $widget.id
         $providerHealth[0].ResourceTypes | Should -Contain $widget.type
     }
+    It 'records a resource deleted after discovery as not assessed, not as a failed provider-detail read (#110)' {
+        # Live run 2026-11-30: 300+ provider-detail reads answered 404 ResourceNotFound for resources
+        # deleted between discovery and the read, each counted as Unavailable.
+        $widget = [pscustomobject]@{
+            id = '/subscriptions/sub-1/resourceGroups/rg/providers/Microsoft.Contoso/widgets/widget-gone'
+            type = 'microsoft.contoso/widgets'; name = 'widget-gone'; subscriptionId = 'sub-1'; resourceGroup = 'rg'
+        }
+        $health = [System.Collections.Generic.List[object]]::new()
+        function global:Invoke-AzRestMethod {
+            param($Path,$Uri,$Method,$Payload,$ErrorAction)
+            $null=$Uri,$Method,$Payload,$ErrorAction
+            if ($Path -match '/providers/Microsoft\.Contoso\?') {
+                return [pscustomobject]@{ StatusCode=200; Content='{"resourceTypes":[{"resourceType":"widgets","apiVersions":["2025-06-01"]}]}' }
+            }
+            if ($Path -match '/widgets/widget-gone\?') {
+                return [pscustomobject]@{ StatusCode=404; Content='{"error":{"code":"ResourceNotFound","message":"The Resource ''Microsoft.Contoso/widgets/widget-gone'' under resource group ''rg'' was not found."}}' }
+            }
+            [pscustomobject]@{ StatusCode=200; Content='{"value":[]}' }
+        }
+
+        $rows = @(Get-ScoutOperationalCollectorEnrichment -Resources @($widget) -Subscriptions @() -IncludeProviderResourceDetails -CollectionHealth $health -WarningVariable Warnings)
+        @($Warnings).Count | Should -Be 0
+        $detail = $rows | Where-Object type -eq 'AZSC/ProviderDetail'
+        $detail.properties.Payload.__AZSCStatus | Should -Be 'ParentDeleted'
+        @($health | Where-Object Status -ne 'NotAssessed').Count | Should -Be 0
+        @($health | Where-Object { $_.Reason -match 'deleted after discovery' }).Count | Should -Be 1
+    }
+
     It 'contains a failed parent request while producing other envelopes' {
         function global:Invoke-AzRestMethod { param($Path,$Method,$Payload,$ErrorAction) $null=$Method,$Payload,$ErrorAction; if($Path -match 'vm-1/providers/microsoft.insights/metrics'){throw 'metrics denied'}; [pscustomobject]@{StatusCode=200;Content='{}'} }
         $Rows=@(Get-ScoutOperationalCollectorEnrichment -Resources $script:Resources -Subscriptions @() -WarningVariable Warnings)

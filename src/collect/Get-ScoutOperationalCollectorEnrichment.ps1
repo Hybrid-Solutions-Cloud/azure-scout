@@ -451,6 +451,23 @@ function Get-ScoutOperationalCollectorEnrichment {
                     return [PSCustomObject]@{ __AZSCStatus = 'OperationInProgress' }
                 }
 
+                # The resource itself was deleted between discovery and this read: Resource Graph listed
+                # it, ARM no longer has it. Seen live as 300+ provider-detail "failures" on a busy
+                # tenant (short-lived Databricks public IPs and similar), each counted Unavailable.
+                # A resource that no longer exists has nothing to read, so it is NotAssessed and says
+                # why. Recognised when the request IS the resource's own GET, or when ARM's 404 names
+                # the resource.
+                $parentName = if ([string]::IsNullOrWhiteSpace($ParentId)) { '' } else { ($ParentId.TrimEnd('/') -split '/')[-1] }
+                $requestIsParent = -not [string]::IsNullOrWhiteSpace($ParentId) -and
+                    ($Path -split '\?', 2)[0].TrimEnd('/') -ieq $ParentId.TrimEnd('/')
+                $messageNamesParent = $parentName -and $Message -match ("(?i)/" + [regex]::Escape($parentName) + "'")
+                if ($StatusCode -eq 404 -and $Message -match '(?i)ResourceNotFound|Resource not found' -and ($requestIsParent -or $messageNamesParent)) {
+                    $reason = "Not assessed: '$parentName' was deleted after discovery; there is nothing left to read."
+                    Complete-ScoutOperationalRequest -Dataset $Dataset -Timer $requestTimer -Status NotSupported -Attempts $Attempt
+                    Add-ScoutOperationalHealth -Dataset $Dataset -Status NotAssessed -ParentId $ParentId -Reason $reason
+                    return [PSCustomObject]@{ __AZSCStatus = 'ParentDeleted'; Reason = $reason }
+                }
+
                 if ($StatusCode -eq 403 -and $Message -match '(?i)AuthorizationFailed|does not have authorization') {
                     return Register-ScoutOperationalDenied -Dataset $Dataset -ParentId $ParentId -Message $Message -Timer $requestTimer -Attempts $Attempt
                 }
@@ -1386,6 +1403,13 @@ function Get-ScoutOperationalCollectorEnrichment {
             $detailError = [string](Get-ScoutValue $detail @('__AZSCError'))
             if (-not [string]::IsNullOrWhiteSpace($detailError)) {
                 Add-ScoutOperationalHealth -Dataset 'ProviderDetails.Resource' -Reason $detailError `
+                    -ParentId $id -ResourceType $resourceType -Collector 'Discovery/ProviderDetails'
+            }
+            elseif ([string](Get-ScoutValue $detail @('__AZSCStatus')) -eq 'ParentDeleted') {
+                # Deleted between discovery and this read (#110): not assessed, not a failure. Recorded
+                # here because only this loop knows the resource type and collector to attribute it to.
+                Add-ScoutOperationalHealth -Dataset 'ProviderDetails.Resource' -Status NotAssessed `
+                    -Reason ([string](Get-ScoutValue $detail @('Reason'))) `
                     -ParentId $id -ResourceType $resourceType -Collector 'Discovery/ProviderDetails'
             }
             ConvertTo-ScoutOperationalEnvelope -Type 'AZSC/ProviderDetail' -Parent $resource -Properties @{

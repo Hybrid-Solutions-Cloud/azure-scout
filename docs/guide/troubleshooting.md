@@ -71,6 +71,12 @@ Resource Health events, user-assigned identities, the Advisor score, reservation
 and the policy compliance summary. Up to v3.18.23 the same line read
 `Running API Inventory at: <subscription>`.
 
+**"Collection gaps: N not read; N partly read; N not applicable or not assessed"** in the run log
+summarises `collection-health.json`. Only *not read* is data Scout tried and failed to get. *Not
+applicable or not assessed* is mostly by design: resource types Azure publishes no detail API for,
+network interfaces whose VM is stopped, resources deleted after discovery, and reads that need a
+permission Reader does not include. Up to v3.18.23 the same total was labelled "Unavailable datasets".
+
 **A warning that a dataset "is not assessed" naming an Azure action** means the identity lacks that
 permission; the rest of the run is unaffected. See
 [Required Permissions](./permissions.md#optional-effective-nic-rules-and-routes-and-workspace-log-queries).

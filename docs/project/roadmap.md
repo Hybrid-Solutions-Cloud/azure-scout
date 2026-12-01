@@ -41,9 +41,9 @@ All collector definitions, source retirement, strict runtime contracts, and repo
 complete. The remaining release steps are package validation, broad test-suite completion, tag, and
 publication. Historical v2 entries below are retained as release history rather than current status.
 
-## Current Release — v3.18.24 — the subscription-details step says what it is doing
+## Current Release — v3.18.24 — clearer run messages, and a resource deleted mid-run is not a failure
 
-The subscription-details step says what it is doing. Its console line read `Running API Inventory at: <subscription>`, which looked as if discovery was starting again; it now reads `Reading subscription details (i of N: health events, identities, Advisor score, reservations, policy compliance): <subscription>` and moves the run progress line. The step reads per-subscription data Resource Graph does not hold and does not repeat discovery or the governance step. See #110.
+Clearer run messages, and a resource deleted mid-run is not a failure. Its console line read `Running API Inventory at: <subscription>`, which looked as if discovery was starting again; it now reads `Reading subscription details (i of N: health events, identities, Advisor score, reservations, policy compliance): <subscription>` and moves the run progress line. The step reads per-subscription data Resource Graph does not hold and does not repeat discovery or the governance step. The extraction summary no longer reports every collection-health note as an unavailable dataset (9,195 on a 90-subscription run, 86% of them not applicable): it now splits them into not read, partly read and not applicable. A resource deleted between discovery and its detail read is recorded as not assessed, deleted after discovery, instead of a failure (over 300 on that run). See #110.
 
 ## Previous Release — v3.18.23 — a permission you do not hold is not a failure, and unread data never reads as good news
 
