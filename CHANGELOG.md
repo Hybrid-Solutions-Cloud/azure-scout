@@ -23,6 +23,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   batch (about 20 minutes one at a time on a 211-workspace estate). The Sentinel ingestion query (a 30-day
   `union *` per workspace, minutes on a busy one) is sent eight at a time with a 300-second client timeout and
   applied in workspace order.
+- **Operational enrichment ran one request at a time.** VM CPU/memory metrics and replication eligibility, Arc
+  policy compliance, and NIC effective security rules and routes (asynchronous POSTs that ARM answers 202 and
+  must be polled) are fetched eight at a time first, following the 202 the same way; anything that does not
+  answer cleanly goes through the existing one-at-a-time path with its retries, warnings and health. A live
+  plan of 135 VMs, 352 Arc machines and 1,401 NICs was about 3,600 serial requests. The patch-assessment
+  lookup no longer filters the whole inventory once per machine (it held one core for minutes with nothing
+  logged); the rows are indexed once. A response without a text content type is now decoded as UTF-8
+  instead of being turned into a list of byte values.
 - **Resource Graph tables lost to the 16 MB response limit.** A page that failed with `ResponsePayloadTooLarge`
   was skipped, because the check read only the SDK's generic "BadRequest" message. The error body is now read;
   the batch restarts with half the page size (down to 50) and then splits the subscription batch. Seen live on
