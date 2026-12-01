@@ -251,6 +251,19 @@ function Get-AZSCResourceLookup {
     return $script:AZSCResourceLookup
 }
 
+function Read-AZSCRowValue {
+    <#
+    .SYNOPSIS
+        A row's property as StrictMode-off code reads it: $null for a $null row or a missing property.
+    #>
+    [CmdletBinding()]
+    param([AllowNull()] $Row, [Parameter(Mandatory)][string] $Name)
+    if ($null -eq $Row) { return $null }
+    $property = $Row.psobject.Properties[$Name]
+    if ($null -eq $property) { return $null }
+    return $property.Value
+}
+
 function Find-AZSCResource {
     <#
     .SYNOPSIS
@@ -267,11 +280,11 @@ function Find-AZSCResource {
     )
 
     if ($Id -isnot [string] -or [string]::IsNullOrEmpty($Id)) {
-        # The rare edge (a row with no parent id): the original scan, so it behaves exactly as before --
-        # under the collectors' rules (StrictMode off), where a row without an id property reads $null.
-        Set-StrictMode -Off
-        if ($Type) { return @($Resources | Where-Object { $_.TYPE -eq $Type -and $_.id -eq $Id }) }
-        return @($Resources | Where-Object { $_.id -eq $Id })
+        # The rare edge (a row with no parent id): the original scan, so it behaves exactly as before.
+        # The collectors run that scan with StrictMode off, where a missing property (or a $null row)
+        # reads as $null; Read-AZSCRowValue gives the same answer under StrictMode Latest.
+        if ($Type) { return @($Resources | Where-Object { (Read-AZSCRowValue $_ 'TYPE') -eq $Type -and (Read-AZSCRowValue $_ 'id') -eq $Id }) }
+        return @($Resources | Where-Object { (Read-AZSCRowValue $_ 'id') -eq $Id })
     }
     $lookup = Get-AZSCResourceLookup -Resources $Resources
     $list = $null
