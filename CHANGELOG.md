@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **A permission the identity does not hold was reported as hundreds of failures (#110).** A live run had every
+  NIC effective-routes and effective-NSG read refused with 403 AuthorizationFailed (238 NICs x 2): those are POST
+  actions (`Microsoft.Network/networkInterfaces/effectiveRouteTable/action`, `.../effectiveNetworkSecurityGroups/action`)
+  that Reader does not include. Operational enrichment now records any 403 as `NotAssessed`, naming the refused
+  action, with one warning per dataset for the run instead of one per resource, and no longer counts it as
+  unavailable. The eight-at-a-time pass keeps a 403 as the answer instead of asking again one at a time.
+- **Storage file-service reads on accounts with no file service.** Blob-only kinds and Premium page-blob accounts
+  are no longer asked for file-service properties (each was an ERROR line in the run log), and a "not supported"
+  answer the code already expects is logged at INFO.
+
 ## [3.18.22] - 2026-11-30 - large tenants: faster scans, nothing silently lost, and a progress line that says what is happening
 
 ### Changed
