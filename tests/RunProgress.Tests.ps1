@@ -9,17 +9,17 @@
 Describe 'Run progress line' {
     BeforeAll {
         . (Join-Path (Split-Path -Parent $PSScriptRoot) 'src/Write-ScoutProgress.ps1')
+        # A stub scoped to this file. It must NOT be a global function: later test files in the same
+        # Pester run call Write-AZSCLog through the engine, and a leftover global stub broke them in CI.
+        function Write-AZSCLog { param($Level, $Message) $script:Logged.Add("$Level $Message") }
     }
 
     BeforeEach {
         $script:Written = [System.Collections.Generic.List[object]]::new()
         $script:Logged = [System.Collections.Generic.List[string]]::new()
         Mock Write-ScoutProgress { $script:Written.Add([pscustomobject]@{ Activity = $Activity; Status = $Status; Percent = $PercentComplete }) }
-        function global:Write-AZSCLog { param($Level, $Message) $script:Logged.Add("$Level $Message") }
         Reset-ScoutRunProgress
     }
-
-    AfterAll { Remove-Item function:global:Write-AZSCLog -ErrorAction SilentlyContinue }
 
     It 'writes the step, its place, the detail and the elapsed time on the top-level record' {
         Set-ScoutRunProgressStage -Name 'operational enrichment' -From 38 -To 62 -Index 4 -Count 7
