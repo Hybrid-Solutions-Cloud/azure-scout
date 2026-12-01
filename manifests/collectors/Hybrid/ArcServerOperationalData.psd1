@@ -58,7 +58,7 @@ $ResUCount = 1
             $OperationalEnvelope = @($Resources | Where-Object { $_.TYPE -eq 'AZSC/Operational/ArcServerOperationalData' -and $_.id -eq $1.id }) | Select-Object -First 1
             $patchData = Get-AZSCSafeProperty -InputObject $OperationalEnvelope -Path 'properties.PatchAssessment'
             $pendingCritical = 'N/A'; $lastPatchTime = 'N/A'
-            if ($patchData -and -not (Get-AZSCSafeProperty -InputObject $patchData -Path '__AZSCError')) {
+            if ($patchData -and -not (Get-AZSCSafeProperty -InputObject $patchData -Path '__AZSCError') -and -not (Get-AZSCSafeProperty -InputObject $patchData -Path '__AZSCStatus')) {
                 $pendingCritical = if (Get-AZSCSafeProperty -InputObject $patchData -Path 'availablePatchCountByClassification.critical') { Get-AZSCSafeProperty -InputObject $patchData -Path 'availablePatchCountByClassification.critical' } else { 0 }
                 $PatchDate = Get-AZSCSafeProperty -InputObject $patchData -Path 'lastModifiedDateTime'
                 $lastPatchTime = if ($PatchDate) { ([datetime]$PatchDate).ToString('yyyy-MM-dd') } else { 'N/A' }

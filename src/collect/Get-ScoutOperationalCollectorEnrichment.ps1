@@ -264,7 +264,11 @@ function Get-ScoutOperationalCollectorEnrichment {
         )
         $timer = Start-ScoutOperationalRequest -Dataset $Dataset -Dynamic
         try {
-            $result = Invoke-ScoutDiagnosticOperation -Operation $Operation
+            # With a known "not supported" answer to expect, the raw failure is logged at INFO; the catch
+            # below and the caller decide what it means (a real failure still becomes a warning and
+            # Unavailable health). Without one it stays ERROR, as before.
+            $failureLevel = if ([string]::IsNullOrWhiteSpace($QuietUnsupportedPattern)) { 'ERROR' } else { 'INFO' }
+            $result = Invoke-ScoutDiagnosticOperation -FailureLevel $failureLevel -Operation $Operation
             Complete-ScoutOperationalRequest -Dataset $Dataset -Timer $timer -Status Success
             return $result
         }
@@ -293,6 +297,38 @@ function Get-ScoutOperationalCollectorEnrichment {
     else {
         Write-Progress -Id 3 -ParentId 2 -Activity 'Operational enrichment' `
             -Status $progressStatus -PercentComplete 0
+    }
+
+    # Datasets whose denial has already been warned about once this run.
+    $OperationalDeniedWarned = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+
+    function Register-ScoutOperationalDenied {
+        <#
+            A 403 AuthorizationFailed is a permission the identity does not hold, not a fault. Seen live:
+            every NIC effective-routes and effective-NSG read (238 NICs x 2) was denied, because those
+            are POST actions -- Microsoft.Network/networkInterfaces/effectiveRouteTable/action and
+            .../effectiveNetworkSecurityGroups/action -- which Reader's */read does not include. It was
+            476 warnings and 476 "unavailable" requests. Now: NotAssessed in collection health naming the
+            refused action, and one warning per dataset for the whole run.
+        #>
+        param(
+            [Parameter(Mandatory)][string]$Dataset,
+            [AllowNull()][string]$ParentId,
+            [Parameter(Mandatory)][string]$Message,
+            [Parameter(Mandatory)][System.Diagnostics.Stopwatch]$Timer,
+            [int]$Attempts = 1
+        )
+        $action = if ($Message -match "(?i)perform action '([^']+)'") { $Matches[1] } else { $null }
+        $reason = if ($action) {
+            "Not assessed: the identity does not have permission for '$action' (HTTP 403). Grant a role that includes it to collect $Dataset."
+        }
+        else { "Not assessed: the identity was denied this read (HTTP 403). Grant a role that allows it to collect $Dataset." }
+        Complete-ScoutOperationalRequest -Dataset $Dataset -Timer $Timer -Status NotSupported -Attempts $Attempts
+        Add-ScoutOperationalHealth -Dataset $Dataset -Status NotAssessed -ParentId $ParentId -Reason $reason
+        if ($OperationalDeniedWarned.Add($Dataset)) {
+            Write-Warning "Get-ScoutOperationalCollectorEnrichment: $Dataset is not assessed: $reason Further denials of $Dataset in this run are recorded in collection health without a warning."
+        }
+        return [PSCustomObject]@{ __AZSCStatus = 'NotAssessed'; Reason = $reason }
     }
 
     function Invoke-ScoutOperationalArm {
@@ -413,6 +449,10 @@ function Get-ScoutOperationalCollectorEnrichment {
                     Complete-ScoutOperationalRequest -Dataset $Dataset -Timer $requestTimer -Status OperationInProgress -Attempts $Attempt
                     Add-ScoutOperationalHealth -Dataset $Dataset -Reason "The Azure operation remained in progress (HTTP 409) after $Attempt attempt(s)." -ParentId $ParentId
                     return [PSCustomObject]@{ __AZSCStatus = 'OperationInProgress' }
+                }
+
+                if ($StatusCode -eq 403 -and $Message -match '(?i)AuthorizationFailed|does not have authorization') {
+                    return Register-ScoutOperationalDenied -Dataset $Dataset -ParentId $ParentId -Message $Message -Timer $requestTimer -Attempts $Attempt
                 }
 
                 if ($Message -match 'NicMustBeAttachedToRunningVm') {
@@ -652,6 +692,12 @@ function Get-ScoutOperationalCollectorEnrichment {
                         elseif ($status -eq 404 -and $request.NotFoundOk) {
                             $outcome = [pscustomobject]@{ Key = $request.Key; Kind = 'NotFound'; Content = $null }
                         }
+                        elseif ($status -eq 403) {
+                            # A refused permission is a final answer: asking again one at a time would
+                            # only be refused again. The caller records it (Register-ScoutOperationalDenied).
+                            $text = if ($response.Content -is [byte[]]) { [System.Text.Encoding]::UTF8.GetString($response.Content) } else { [string]$response.Content }
+                            $outcome = [pscustomobject]@{ Key = $request.Key; Kind = 'Denied'; Content = $text }
+                        }
                         elseif ($status -in @(429, 500, 502, 503, 504) -and $attempt -lt 3) {
                             $wait = 1000 * $attempt
                             foreach ($name in 'Retry-After', 'x-ms-ratelimit-microsoft.costmanagement-entity-retry-after') {
@@ -696,11 +742,22 @@ function Get-ScoutOperationalCollectorEnrichment {
             [Parameter(Mandatory)][string]$Key,
             [Parameter(Mandatory)][string]$Dataset,
             [Parameter(Mandatory)][scriptblock]$Fallback,
+            [AllowNull()][string]$ParentId,
             [switch]$Dynamic
         )
         if (-not $Prefetch.ContainsKey($Key)) { return & $Fallback }
         $answer = $Prefetch[$Key]
         $prefetchTimer = Start-ScoutOperationalRequest -Dataset $Dataset -Dynamic:$Dynamic
+        if ($answer.Kind -eq 'Denied') {
+            $deniedMessage = [string]$answer.Content
+            try {
+                $deniedBody = $deniedMessage | ConvertFrom-Json -ErrorAction Stop
+                $deniedError = if ($deniedBody.PSObject.Properties['error']) { $deniedBody.error } else { $deniedBody }
+                if ($deniedError.PSObject.Properties['message']) { $deniedMessage = 'AuthorizationFailed: ' + [string]$deniedError.message }
+            }
+            catch { $null = $_ }
+            return Register-ScoutOperationalDenied -Dataset $Dataset -ParentId $ParentId -Message $deniedMessage -Timer $prefetchTimer
+        }
         if ($answer.Kind -eq 'NotFound') {
             Complete-ScoutOperationalRequest -Dataset $Dataset -Timer $prefetchTimer -Status NotConfigured
             return [PSCustomObject]@{ __AZSCStatus = 'NotConfigured' }
@@ -948,7 +1005,7 @@ function Get-ScoutOperationalCollectorEnrichment {
         $SubscriptionId = [string](Get-ScoutValue $Vm @('subscriptionId'))
         $VmName = [string](Get-ScoutValue $Vm @('name', 'NAME'))
         # 404 here means ASR has never evaluated this VM -- expected for most VMs, not a defect.
-        $Eligibility = Use-ScoutOperationalPrefetch -Prefetch $OperationalPrefetch -Key "elig|$Id" -Dataset 'VirtualMachine.ReplicationEligibility' -Fallback {
+        $Eligibility = Use-ScoutOperationalPrefetch -Prefetch $OperationalPrefetch -ParentId $Id -Key "elig|$Id" -Dataset 'VirtualMachine.ReplicationEligibility' -Fallback {
             Invoke-ScoutOperationalArm -Dataset 'VirtualMachine.ReplicationEligibility' -ParentId $Id -QuietNotFound -Path "/subscriptions/$SubscriptionId/providers/Microsoft.RecoveryServices/replicationEligibilityResults/${VmName}?api-version=2022-10-01"
         }
         if (-not $VaultsBySubscription.ContainsKey($SubscriptionId)) {
@@ -976,10 +1033,10 @@ function Get-ScoutOperationalCollectorEnrichment {
             }
         }
         $Properties = @{
-            CpuMetrics = Use-ScoutOperationalPrefetch -Prefetch $OperationalPrefetch -Key "cpu|$Id" -Dataset 'VirtualMachine.CpuMetrics' -Fallback {
+            CpuMetrics = Use-ScoutOperationalPrefetch -Prefetch $OperationalPrefetch -ParentId $Id -Key "cpu|$Id" -Dataset 'VirtualMachine.CpuMetrics' -Fallback {
                 Invoke-ScoutOperationalArm -Dataset 'VirtualMachine.CpuMetrics' -ParentId $Id -QuietNotFound -Path "$BaseMetric&metricnames=Percentage+CPU"
             }
-            MemoryMetrics = Use-ScoutOperationalPrefetch -Prefetch $OperationalPrefetch -Key "mem|$Id" -Dataset 'VirtualMachine.MemoryMetrics' -Fallback {
+            MemoryMetrics = Use-ScoutOperationalPrefetch -Prefetch $OperationalPrefetch -ParentId $Id -Key "mem|$Id" -Dataset 'VirtualMachine.MemoryMetrics' -Fallback {
                 Invoke-ScoutOperationalArm -Dataset 'VirtualMachine.MemoryMetrics' -ParentId $Id -QuietNotFound -Path "$BaseMetric&metricnames=Available+Memory+Bytes"
             }
             ReplicationEligibility = $Eligibility
@@ -1008,7 +1065,7 @@ function Get-ScoutOperationalCollectorEnrichment {
         ConvertTo-ScoutOperationalEnvelope -Type 'AZSC/Operational/ArcServerOperationalData' -Parent $Arc -Properties @{ PatchAssessment = $Patch }
 
         $SubId = [string](Get-ScoutValue $Arc @('subscriptionId'))
-        $Policy = Use-ScoutOperationalPrefetch -Prefetch $OperationalPrefetch -Key "arcpolicy|$Id" -Dataset 'ARCServers.PolicyCompliance' -Fallback {
+        $Policy = Use-ScoutOperationalPrefetch -Prefetch $OperationalPrefetch -ParentId $Id -Key "arcpolicy|$Id" -Dataset 'ARCServers.PolicyCompliance' -Fallback {
             Invoke-ScoutOperationalArm -Dataset 'ARCServers.PolicyCompliance' -ParentId $Id -Method POST -Path "/subscriptions/$SubId/providers/Microsoft.PolicyInsights/policyStates/latest/queryResults?api-version=2019-10-01&`$filter=resourceId eq '$Id'&`$top=100" -Payload '{}'
         }
         # Arc-enabled servers (Microsoft.HybridCompute/machines) do not publish guest-OS metrics
@@ -1049,7 +1106,7 @@ function Get-ScoutOperationalCollectorEnrichment {
             }
             continue
         }
-        $effectiveNsgs = Use-ScoutOperationalPrefetch -Prefetch $OperationalPrefetch -Key "nsg|$Id" -Dataset 'NetworkInterface.EffectiveNetworkSecurityGroups' -Fallback {
+        $effectiveNsgs = Use-ScoutOperationalPrefetch -Prefetch $OperationalPrefetch -ParentId $Id -Key "nsg|$Id" -Dataset 'NetworkInterface.EffectiveNetworkSecurityGroups' -Fallback {
             Invoke-ScoutOperationalArm `
                 -Dataset 'NetworkInterface.EffectiveNetworkSecurityGroups' `
                 -ParentId $Id `
@@ -1057,7 +1114,7 @@ function Get-ScoutOperationalCollectorEnrichment {
                 -PollAsync `
                 -Path "$Id/effectiveNetworkSecurityGroups?api-version=2025-05-01"
         }
-        $effectiveRoutes = Use-ScoutOperationalPrefetch -Prefetch $OperationalPrefetch -Key "routes|$Id" -Dataset 'NetworkInterface.EffectiveRouteTable' -Fallback {
+        $effectiveRoutes = Use-ScoutOperationalPrefetch -Prefetch $OperationalPrefetch -ParentId $Id -Key "routes|$Id" -Dataset 'NetworkInterface.EffectiveRouteTable' -Fallback {
             Invoke-ScoutOperationalArm `
                 -Dataset 'NetworkInterface.EffectiveRouteTable' `
                 -ParentId $Id `
@@ -1149,7 +1206,20 @@ function Get-ScoutOperationalCollectorEnrichment {
                             }
                         }
                     }
-                    try {
+                    # The mirror image for files: blob-only account kinds, and a Premium general-purpose
+                    # account (page blobs only, SKU tier Premium), have no file service and answer
+                    # "File is not supported for the account" (seen live on three accounts, each also an
+                    # ERROR line in the run log). They are not asked (#110).
+                    $AccountSku = Get-ScoutValue $Account @('sku', 'SKU')
+                    $AccountSkuName = if ($AccountSku -is [System.Collections.IDictionary]) { [string]$AccountSku['name'] } else { [string](Get-ScoutValue $AccountSku @('name', 'Name')) }
+                    $AccountSkuTier = if ($AccountSku -is [System.Collections.IDictionary]) { [string]$AccountSku['tier'] } else { [string](Get-ScoutValue $AccountSku @('tier', 'Tier')) }
+                    $HasNoFileService = $AccountKind -in @('BlobStorage', 'BlockBlobStorage') -or
+                        ($AccountKind -in @('Storage', 'StorageV2') -and ($AccountSkuTier -ieq 'Premium' -or $AccountSkuName -like 'Premium_*'))
+                    if ($HasNoFileService) {
+                        Write-Verbose "Get-ScoutOperationalCollectorEnrichment: StorageAccounts.FileService is not supported for '$Id' (kind $AccountKind, SKU $AccountSkuName)."
+                        $File = [PSCustomObject]@{ __AZSCStatus = 'NotSupported' }
+                    }
+                    else { try {
                         $File = Invoke-ScoutOperationalTrackedCommand -Dataset 'StorageAccounts.FileService' -Operation {
                             Get-AzStorageFileServiceProperty -ResourceGroupName (Get-ScoutValue $Account @('resourceGroup', 'RESOURCEGROUP')) -Name (Get-ScoutValue $Account @('name', 'NAME')) -ErrorAction Stop
                         } -QuietUnsupportedPattern '(?i)File is not supported for the account'
@@ -1163,7 +1233,7 @@ function Get-ScoutOperationalCollectorEnrichment {
                             Write-Warning "Get-ScoutOperationalCollectorEnrichment: StorageAccounts.FileService failed for '$Id': $($_.Exception.Message)"
                             $File = [PSCustomObject]@{ __AZSCError = $_.Exception.Message }
                         }
-                    }
+                    } }
                 }
                 $StorageResults[$AccountIndex] = [PSCustomObject]@{ BlobService = $Blob; FileService = $File }
             }

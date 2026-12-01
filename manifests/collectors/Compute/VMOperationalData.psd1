@@ -99,7 +99,7 @@ $ResUCount = 1
             }) | Select-Object -First 1
             $PatchAssessment = Get-AZSCSafeProperty -InputObject $OperationalEnvelope -Path 'properties.PatchAssessment'
             $pendingCritical  = 'N/A'; $pendingImportant = 'N/A'; $lastPatchTime = 'N/A'
-            if ($PatchAssessment -and -not (Get-AZSCSafeProperty -InputObject $PatchAssessment -Path '__AZSCError')) {
+            if ($PatchAssessment -and -not (Get-AZSCSafeProperty -InputObject $PatchAssessment -Path '__AZSCError') -and -not (Get-AZSCSafeProperty -InputObject $PatchAssessment -Path '__AZSCStatus')) {
                 $pendingCritical = if (Get-AZSCSafeProperty -InputObject $PatchAssessment -Path 'criticalAndSecurityPatchCount') { Get-AZSCSafeProperty -InputObject $PatchAssessment -Path 'criticalAndSecurityPatchCount' } else { 0 }
                 $pendingImportant = if (Get-AZSCSafeProperty -InputObject $PatchAssessment -Path 'otherPatchCount') { Get-AZSCSafeProperty -InputObject $PatchAssessment -Path 'otherPatchCount' } else { 0 }
                 $PatchStart = Get-AZSCSafeProperty -InputObject $PatchAssessment -Path 'startDateTime'

@@ -440,6 +440,46 @@ Describe 'Get-ScoutOperationalCollectorEnrichment' {
         @($health | Where-Object Status -ne 'NotAssessed').Count | Should -Be 0
     }
 
+    It 'records a denied NIC effective read as not assessed naming the action, with one warning per dataset for the run (#110)' {
+        # Live run 2026-11-30: every effective-routes and effective-NSG POST was refused (403
+        # AuthorizationFailed) -- Reader does not include those actions. 476 warnings became two.
+        $nics = @(foreach ($n in 'nic-a', 'nic-b') {
+                [pscustomobject]@{
+                    id = "/subscriptions/sub-1/resourceGroups/rg/providers/Microsoft.Network/networkInterfaces/$n"
+                    type = 'microsoft.network/networkinterfaces'; name = $n; subscriptionId = 'sub-1'; resourceGroup = 'rg'
+                    properties = @{ virtualMachine = @{ id = '/subscriptions/sub-1/resourceGroups/rg/providers/Microsoft.Compute/virtualMachines/vm-on' } }
+                }
+            })
+        $health = [System.Collections.Generic.List[object]]::new()
+        function global:Invoke-AzRestMethod {
+            param($Path,$Uri,$Method,$Payload,$ErrorAction) $null=$Uri,$Method,$Payload,$ErrorAction
+            if ($Path -match '/(effective[A-Za-z]+)\?') {
+                $action = "Microsoft.Network/networkInterfaces/$($Matches[1])/action"
+                return [pscustomobject]@{ StatusCode=403; Content=('{"error":{"code":"AuthorizationFailed","message":"The client does not have authorization to perform action ''' + $action + ''' over scope ''/subscriptions/sub-1''."}}') }
+            }
+            [pscustomobject]@{StatusCode=200;Content='{"value":[]}' }
+        }
+        $rows = @(Get-ScoutOperationalCollectorEnrichment -Resources $nics -Subscriptions @() -CollectionHealth $health -WarningVariable Warnings -WarningAction SilentlyContinue)
+        @($Warnings).Count | Should -Be 2 -Because 'one per denied dataset, not one per NIC'
+        @($rows | Where-Object type -eq 'AZSC/Operational/NetworkInterface').Count | Should -Be 2
+        @($rows | Where-Object type -eq 'AZSC/Operational/NetworkInterface')[0].properties.EffectiveRouteTable.__AZSCStatus | Should -Be 'NotAssessed'
+        @($health | Where-Object Status -eq 'NotAssessed').Count | Should -Be 4
+        @($health | Where-Object Status -ne 'NotAssessed').Count | Should -Be 0
+        @($health | Where-Object { $_.Reason -match 'effectiveRouteTable/action' }).Count | Should -Be 2
+    }
+
+    It 'does not ask a blob-only or Premium page-blob storage account for its file service (#110)' {
+        $accounts = @(
+            [pscustomobject]@{ id='/subscriptions/sub-1/resourceGroups/rg/providers/Microsoft.Storage/storageAccounts/blockblob'; type='microsoft.storage/storageaccounts'; name='blockblob'; kind='BlockBlobStorage'; subscriptionId='sub-1'; resourceGroup='rg' }
+            [pscustomobject]@{ id='/subscriptions/sub-1/resourceGroups/rg/providers/Microsoft.Storage/storageAccounts/premiumv2'; type='microsoft.storage/storageaccounts'; name='premiumv2'; kind='StorageV2'; sku=[pscustomobject]@{ name='Premium_LRS'; tier='Premium' }; subscriptionId='sub-1'; resourceGroup='rg' }
+            [pscustomobject]@{ id='/subscriptions/sub-1/resourceGroups/rg/providers/Microsoft.Storage/storageAccounts/standardv2'; type='microsoft.storage/storageaccounts'; name='standardv2'; kind='StorageV2'; sku=[pscustomobject]@{ name='Standard_LRS'; tier='Standard' }; subscriptionId='sub-1'; resourceGroup='rg' }
+        )
+        $rows = @(Get-ScoutOperationalCollectorEnrichment -Resources $accounts -Subscriptions @() -WarningVariable Warnings)
+        $script:FileCalls | Should -Be 1 -Because 'only the Standard general-purpose account has a file service'
+        @($Warnings).Count | Should -Be 0
+        @($rows | Where-Object type -eq 'AZSC/Operational/StorageAccount').Count | Should -Be 3
+    }
+
     It 'keeps a provider detail whose JSON has keys that differ only in case' {
         # Live run 2026-11-23: four network resources were lost with "keys with different casing".
         $widget = [pscustomobject]@{

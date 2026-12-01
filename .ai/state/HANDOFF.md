@@ -1,6 +1,19 @@
 # Handoff
 
-## Session 2026-11-30 — large-tenant scan speed and data loss (PR #109, unreleased)
+## Session 2026-11-30 (late) — 3.18.22 released; follow-up PR #112
+
+3.18.22 released: PR #109 merged by the HCS app (`f308d3c6`), tag `v3.18.22`, GitHub release, PowerShell Gallery
+publish; a fresh `Save-PSResource` download matched all 626 staged files (SHA-256, 0 differences). Includes #104
+(completeness, from #111). Not installed on this VM yet: the installed 3.18.21 is in Program Files (needs elevation)
+and a live run was still using it. Also in 3.18.22: run-level progress line (step i/7, counts, elapsed), operational
+enrichment 8-wide with 202 polling, patch rows indexed once, Sentinel 403 is NotAssessed.
+Open: PR #112 (operational 403 = NotAssessed naming the action, one warning per dataset; no file-service read on
+blob-only/Premium accounts; collectors show any `__AZSCStatus`/`__AZSCError` marker as N/A, which also fixes 0 pending
+patches for unassessed machines). Next: CI on #112, release 3.18.23, live rerun on the 90-subscription tenant on the
+installed release and compare elapsed times (3.18.21 run: discovery+child sweep 1h40m, security sweep 59m,
+operational enrichment 3h06m).
+
+## Session 2026-11-30 — large-tenant scan speed and data loss (PR #109, released as 3.18.22)
 
 Monitored a live 3.18.21 ArmOnly run (90 subscriptions, 211 workspaces, ~550 storage accounts): extraction sat at 4%
 for 90+ min. Fixes on branch fix/storage-child-parallel, PR #109 (issues #107, #108, #110): storage, Log Analytics,
