@@ -108,6 +108,16 @@ back empty with `Reader` assigned, the cause is a **billing setting**, not a per
 `Cost Management Reader`, substitutes for it. See [Troubleshooting](./troubleshooting.md).
 :::
 
+### Optional: effective NIC rules and routes, and workspace log queries
+
+Two more reads are refused under `Reader` alone. Scout records each as **Not assessed**, naming what
+to grant, with one warning per dataset for the whole run; neither is reported as a failure.
+
+| Data | Why `Reader` is not enough | What to grant |
+|------|----------------------------|---------------|
+| Effective security rules and effective routes of a VM's network interface | They are POST actions, `Microsoft.Network/networkInterfaces/effectiveNetworkSecurityGroups/action` and `.../effectiveRouteTable/action`, which `Reader`'s `*/read` does not include | A custom role with those two actions (or `Network Contributor`, which is broader than needed) at the subscriptions that hold the VMs |
+| Ingestion freshness of a Log Analytics workspace (the Sentinel Ingestion worksheet) | The workspace refused the log query (HTTP 403), typically because of workspace or table access control | `Log Analytics Reader` on the workspace |
+
 The pre-flight checker validates:
 
 - **Subscription Enumeration** — Can `Get-AzSubscription` return at least one subscription? (Fail if not)

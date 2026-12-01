@@ -56,6 +56,31 @@ That run took **8 minutes in total**. The same tenant took 2 hours 48 minutes on
 `scout-run.log` records every phase with its elapsed time (`Extraction subphase ...` lines), so a
 slow run can be compared phase by phase against this table.
 
+### Large tenants
+
+Time grows with the number of resources Scout reads one by one (storage accounts, workspaces, VMs,
+Arc machines, NICs), not with the number of subscriptions. On a 90-subscription tenant with about
+550 storage accounts, 211 Log Analytics workspaces, 135 VMs, 352 Arc machines and 1,401 NICs, v3.18.21
+spent over six hours collecting. From v3.18.22 those reads run eight at a time; see the
+[changelog](../project/changelog.md). While a long run works, the progress line shows the step, a
+done/total count and the elapsed time, and `scout-run.log` gets a `Progress: ...` line at every step.
+
+**"Reading subscription details (i of N: …)" is not a second inventory.** Discovery from Resource
+Graph is finished by then. This step reads per-subscription data Resource Graph does not hold:
+Resource Health events, user-assigned identities, the Advisor score, reservation recommendations
+and the policy compliance summary. Up to v3.18.23 the same line read
+`Running API Inventory at: <subscription>`.
+
+**"Collection gaps: N not read; N partly read; N not applicable or not assessed"** in the run log
+summarises `collection-health.json`. Only *not read* is data Scout tried and failed to get. *Not
+applicable or not assessed* is mostly by design: resource types Azure publishes no detail API for,
+network interfaces whose VM is stopped, resources deleted after discovery, and reads that need a
+permission Reader does not include. Up to v3.18.23 the same total was labelled "Unavailable datasets".
+
+**A warning that a dataset "is not assessed" naming an Azure action** means the identity lacks that
+permission; the rest of the run is unaffected. See
+[Required Permissions](./permissions.md#optional-effective-nic-rules-and-routes-and-workspace-log-queries).
+
 ## Run logs
 
 **Every run writes one log, `scout-run.log`, into its run folder — you do not have to ask for it.**

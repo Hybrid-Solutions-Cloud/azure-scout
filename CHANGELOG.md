@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.18.24] - 2026-11-30 - the discovery index on large tenants, clearer run messages, and deleted resources are not failures
+
+### Changed
+
+- **The per-subscription details step no longer reads like a second inventory.** Its console line said
+  "Running API Inventory at: <subscription>", which looked as if discovery was starting again. It now reads
+  "Reading subscription details (i of N: health events, identities, Advisor score, reservations, policy
+  compliance): <subscription>" and moves the run's progress line. This step reads data Resource Graph does not
+  hold; it is not a repeat of discovery, and it does not re-read what the governance step reads (policy
+  assignments): it reads the per-assignment compliance summary and custom definitions. The code comment that
+  said otherwise is corrected.
+- **"Unavailable datasets" counted everything.** The extraction summary gave one number for every
+  collection-health note, so a run whose notes were 86% "not applicable" (resource types with no detail API,
+  NICs on stopped VMs) reported 9,195 unavailable datasets. The line is now `Collection gaps: N not read;
+  N partly read; N not applicable or not assessed`, with the details in `collection-health.json`.
+
+### Fixed
+
+- **The discovery index took days on a large tenant.** After collection, every resource's properties (and
+  provider-detail payload) are searched for references to other resources to build the relationship map. That
+  walk was one PowerShell function call and one Sort-Object per property node; on a 90-subscription tenant it
+  indexed about 100 of 281,529 rows a minute. It now runs compiled, visiting the same nodes in the same order
+  (23x faster on the committed fixtures, 38x on a 20,000-node payload, identical output), with the PowerShell
+  walk kept as the fallback and held to it by `tests/ArmReferenceWalker.Equivalence.Tests.ps1`.
+- **A resource deleted between discovery and its detail read counted as a failure.** On a busy tenant over 300
+  provider-detail reads answered 404 ResourceNotFound for resources that no longer existed (short-lived
+  Databricks public IPs and similar), each recorded as Unavailable. Operational enrichment now records them as
+  not assessed, "deleted after discovery", without a warning.
+
 ## [3.18.23] - 2026-11-30 - a permission you do not hold is not a failure, and unread data never reads as good news
 
 ### Fixed

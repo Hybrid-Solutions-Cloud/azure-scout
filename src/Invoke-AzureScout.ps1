@@ -1384,7 +1384,16 @@ Function Invoke-AzureScout {
         'Policy definitions' = @($PolicyDef).Count
         'Policy set defs'    = @($PolicySetDef).Count
         'Cost rows'          = @($CostData).Count
-        'Unavailable datasets' = @($CollectionHealth).Count
+        # One count used to cover every collection-health note, so a run that was 86% "not
+        # applicable" (types with no detail API, NICs on stopped VMs) read as thousands of
+        # unavailable datasets (#110). The notes are split by what they mean.
+        'Collection gaps'    = & {
+            $notes = @($CollectionHealth | Where-Object { $null -ne $_ })
+            $notRead = @($notes | Where-Object { $_.PSObject.Properties['Status'] -and [string]$_.Status -in 'Unavailable', 'Failed' }).Count
+            $partial = @($notes | Where-Object { $_.PSObject.Properties['Status'] -and [string]$_.Status -eq 'Partial' }).Count
+            $notAssessed = $notes.Count - $notRead - $partial
+            '{0:N0} not read; {1:N0} partly read; {2:N0} not applicable or not assessed (details in collection-health.json)' -f $notRead, $partial, $notAssessed
+        }
     }
 
     if ($Automation.IsPresent)

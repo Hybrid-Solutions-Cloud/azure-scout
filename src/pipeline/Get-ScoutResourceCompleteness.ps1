@@ -9,6 +9,7 @@ $script:ScoutResourceCompletenessScriptRoot = $PSScriptRoot
 # Every discovery record carries a category (AB#9300); a standalone dot-source needs the resolver.
 if (-not (Get-Command Get-ScoutResourceCategory -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'Get-ScoutResourceCategory.ps1') }
 if (-not (Get-Command Initialize-ScoutDiscoveryRedactor -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'Initialize-ScoutDiscoveryRedactor.ps1') }
+if (-not (Get-Command Initialize-ScoutArmReferenceWalker -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'Initialize-ScoutArmReferenceWalker.ps1') }
 
 <#
 .SYNOPSIS
@@ -171,8 +172,25 @@ function Get-ScoutArmReference {
         [AllowNull()]$InputObject,
         [string]$Path = 'properties',
         [ValidateRange(1, 100)][int]$Depth = 1,
-        [ValidateRange(1, 100)][int]$MaximumDepth = 40
+        [ValidateRange(1, 100)][int]$MaximumDepth = 40,
+        # Force the PowerShell walk below (the reference implementation the compiled walker is held
+        # to by tests/ArmReferenceWalker.Equivalence.Tests.ps1).
+        [switch]$UsePowerShell
     )
+
+    # The compiled walker visits the same nodes in the same order in one call per resource, instead
+    # of one PowerShell call and one Sort-Object per node: about 100 index rows a minute on a large
+    # tenant became the slowest step of a run (#110).
+    if (-not $UsePowerShell -and $Depth -eq 1 -and (Initialize-ScoutArmReferenceWalker)) {
+        foreach ($pair in [AzureScout.ArmReferenceWalker]::Find($InputObject, $Path, $Depth, $MaximumDepth)) {
+            [pscustomobject]@{
+                TargetId         = $pair[0]
+                PropertyPath     = $pair[1]
+                RelationshipType = Get-ScoutArmReferenceRelationshipType -Path $pair[1]
+            }
+        }
+        return
+    }
 
     if ($null -eq $InputObject -or $Depth -gt $MaximumDepth) { return }
 
@@ -193,7 +211,7 @@ function Get-ScoutArmReference {
 
     if ($InputObject -is [System.Collections.IDictionary]) {
         foreach ($key in @($InputObject.Keys | Sort-Object { [string]$_ })) {
-            Get-ScoutArmReference -InputObject $InputObject[$key] -Path "$Path.$key" -Depth ($Depth + 1) -MaximumDepth $MaximumDepth
+            Get-ScoutArmReference -InputObject $InputObject[$key] -Path "$Path.$key" -Depth ($Depth + 1) -MaximumDepth $MaximumDepth -UsePowerShell
         }
         return
     }
@@ -201,7 +219,7 @@ function Get-ScoutArmReference {
     if ($InputObject -is [System.Collections.IEnumerable]) {
         $index = 0
         foreach ($item in $InputObject) {
-            Get-ScoutArmReference -InputObject $item -Path "$Path[$index]" -Depth ($Depth + 1) -MaximumDepth $MaximumDepth
+            Get-ScoutArmReference -InputObject $item -Path "$Path[$index]" -Depth ($Depth + 1) -MaximumDepth $MaximumDepth -UsePowerShell
             $index++
         }
         return
@@ -209,7 +227,7 @@ function Get-ScoutArmReference {
 
     foreach ($property in @($InputObject.PSObject.Properties | Sort-Object Name)) {
         if ($property.MemberType -notin @('NoteProperty', 'Property', 'AliasProperty', 'ScriptProperty')) { continue }
-        Get-ScoutArmReference -InputObject $property.Value -Path "$Path.$($property.Name)" -Depth ($Depth + 1) -MaximumDepth $MaximumDepth
+        Get-ScoutArmReference -InputObject $property.Value -Path "$Path.$($property.Name)" -Depth ($Depth + 1) -MaximumDepth $MaximumDepth -UsePowerShell
     }
 }
 
