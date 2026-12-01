@@ -43,7 +43,7 @@ publication. Historical v2 entries below are retained as release history rather 
 
 ## Current Release — v3.18.24 — the subscription-details step says what it is doing
 
-The subscription-details step says what it is doing. Its console line read "Running API Inventory at: <subscription>", which looked as if discovery was starting again; it now reads "Reading subscription details (i of N: health events, identities, Advisor score, reservations, policy compliance): <subscription>" and moves the run progress line. The step reads per-subscription data Resource Graph does not hold and does not repeat discovery or the governance step. See #110.
+The subscription-details step says what it is doing. Its console line read `Running API Inventory at: <subscription>`, which looked as if discovery was starting again; it now reads `Reading subscription details (i of N: health events, identities, Advisor score, reservations, policy compliance): <subscription>` and moves the run progress line. The step reads per-subscription data Resource Graph does not hold and does not repeat discovery or the governance step. See #110.
 
 ## Previous Release — v3.18.23 — a permission you do not hold is not a failure, and unread data never reads as good news
 
