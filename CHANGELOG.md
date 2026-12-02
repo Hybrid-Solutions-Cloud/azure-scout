@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Performance
+
+- **Large-tenant runs no longer spend about an hour in local loops (#122).** Measured on an
+  89-subscription inventory run (3.18.25), none of these steps made an Azure call:
+  - The Defender clean-up that drops assessments of deleted resources rebuilt its list of every
+    resource id once per subscription: 89 passes over ~219k rows, about 22 minutes. The list is
+    now built once.
+  - Processing forced a full garbage collection plus two sleeps after each of the 18 collector
+    categories, about 30 seconds each (9.5 minutes). The forced collection is gone.
+  - Reshaping the inventory for the report re-read every row's type through the slow nested
+    property reader on about 20 passes (11 minutes). Each row's type is now read once and the
+    multi-type datasets merge per-type position lists, in the same row order.
+  - The VM quota lookup filtered every resource once per subscription (about 7 minutes for one
+    quota row). Resources are now grouped by subscription in one pass.
+  Output is unchanged.
+
 ## [3.18.26] - 2026-12-01 - Large-tenant runs reach their reports, Defender alerts keep their sheet, Arc operational data without full scans, throttled reads wait it out
 
 ### Fixed
