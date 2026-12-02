@@ -20,7 +20,12 @@ The operator's completed 89-subscription run was on **3.18.25** (not 3.18.26): i
   id, missing network collectors, MG-scope policy assignments, preflight for invisible subscriptions/permissions).
 - Docs: CHANGELOG/RELEASES/docs changelog/roadmap/psd1 at 3.18.27; roadmap has a "Next — open work" table; RELEASES.md
   names GitHub Issues as the source of truth. Audit: every tag 3.17.0-3.18.26 is in all four docs and GitHub releases.
-- **Next:** after #123 merges: tag v3.18.27, GitHub release, Gallery publish + hash verify. Operator reruns on 3.18.27.
+- **Released 2026-12-02:** PR #123 merged `54c87dea` (CI test-and-lint + build green), tag `v3.18.27`, GitHub
+  release, Gallery-verified: 627 files, 0 hash differences. Locally one failure beyond the 58 exporter ones: the
+  multi-tenant "stopped mid-tenant -> Interrupted" test in `tests/MenuSpeedAndAssessmentLog.Tests.ps1`
+  (timing-sensitive; passes in CI).
+- **Next:** operator runs `Update-Module AzureScout` and reruns on 3.18.27. Do #124 before any large-tenant
+  assessment run.
 
 ## Session 2026-12-01 (evening) — 3.18.26 released; the 89-subscription 3.18.25 run
 
