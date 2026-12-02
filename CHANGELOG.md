@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **The Draw.io network diagram is opt-in (#120).** A run now produces the React report, the JSON
+  exports and the retained raw data, and no `.drawio` file, unless `-IncludeDiagram` is passed (or
+  `-DiagramFullEnvironment`, which implies it). The guided menu leaves "Network diagrams" unticked;
+  ticking it adds `-IncludeDiagram`. `-SkipDiagram` still binds so existing automation keeps
+  working, and wins if both are passed. On an 89-subscription tenant the diagram step was 17
+  minutes of the run.
+
 ## [3.18.26] - 2026-12-01 - Large-tenant runs reach their reports, Defender alerts keep their sheet, Arc operational data without full scans, throttled reads wait it out
 
 ### Fixed

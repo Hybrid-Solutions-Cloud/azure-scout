@@ -132,7 +132,7 @@ function Get-AZSCMultiTenantSelectionSummary {
 
     $enabled = foreach ($name in @(
         'SecurityCenter', 'IncludeCosts', 'QuotaUsage', 'CheckResourceProviders', 'IncludeDevOps',
-        'IncludeOkta', 'IncludeOnPremisesIdentity', 'IncludeTags', 'Heavy'
+        'IncludeOkta', 'IncludeOnPremisesIdentity', 'IncludeTags', 'Heavy', 'IncludeDiagram'
     )) {
         if ($InvocationParameters.ContainsKey($name) -and [bool]$InvocationParameters[$name]) { $name }
     }
@@ -218,7 +218,7 @@ function Export-AZSCMultiTenantOverview {
 function Get-AZSCCheckpointParameterName {
     @('AzureEnvironment','ReportName','SubscriptionID','ManagementGroup','ResourceGroup','TagKey','TagValue',
       'SecurityCenter','Heavy','SkipAdvisory','SkipPolicy','SkipAPIs','IncludeTags','SkipVMDetails',
-      'IncludeCosts','QuotaUsage','SkipDiagram','Lite','DeviceLogin','DiagramFullEnvironment','Scope',
+      'IncludeCosts','QuotaUsage','SkipDiagram','IncludeDiagram','Lite','DeviceLogin','DiagramFullEnvironment','Scope',
       'SkipPermissionCheck','CheckResourceProviders','IncludeEntraPermissions','OutputFormat','Assessment',
       'InventoryAndAssessment','CollectOnly','Category','IncludeDevOps','DevOpsOrganization','IncludeOkta',
       'OktaOrganizationUrl','IncludeOnPremisesIdentity','ReportIdentity','DefaultReportMode','AppId','CertificatePath')

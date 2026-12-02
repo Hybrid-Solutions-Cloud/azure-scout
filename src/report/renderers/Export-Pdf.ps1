@@ -824,7 +824,7 @@ function Export-Pdf {
         if (-not $diagram) {
             # AB#6737 -- widened from a bare "diagram.jpg was not found" message. Scout's own
             # network-diagram pipeline (Start-AZSCDrawIODiagram, wired up by the wizard's
-            # "Network diagrams" option / Invoke-AzureScout without -SkipDiagram) never produces
+            # "Network diagrams" option / Invoke-AzureScout -IncludeDiagram) never produces
             # a raster image at all -- it only ever writes a .drawio (mxfile/XML) document. There
             # is no rasterization step anywhere in this codebase (no headless browser, no
             # drawio-desktop CLI, no ImageMagick), and this module deliberately stays
@@ -832,7 +832,7 @@ function Export-Pdf {
             # one is out of this renderer's scope. Silently dropping the diagram section would
             # look like a bug; this note explains the real gap and the concrete manual workaround
             # instead.
-            $diagramNote = 'Architecture diagram not embedded for this run. Scout''s network-diagram pipeline (the wizard''s "Network diagrams" option, or Invoke-AzureScout without -SkipDiagram) produces a .drawio file, not a JPEG -- this module has no diagram-rasterization step (no headless browser or image-conversion dependency is bundled) and cannot convert it automatically. To embed a diagram in this PDF: open the .drawio file at https://app.diagrams.net (or the desktop app), use File > Export as > JPEG, save the result as "diagram.jpg" in this report''s output folder, and re-render.'
+            $diagramNote = 'Architecture diagram not embedded for this run. Scout''s network-diagram pipeline (the wizard''s "Network diagrams" option, or Invoke-AzureScout -IncludeDiagram) produces a .drawio file, not a JPEG -- this module has no diagram-rasterization step (no headless browser or image-conversion dependency is bundled) and cannot convert it automatically. To embed a diagram in this PDF: open the .drawio file at https://app.diagrams.net (or the desktop app), use File > Export as > JPEG, save the result as "diagram.jpg" in this report''s output folder, and re-render.'
         }
 
         # ==== Cover page ====

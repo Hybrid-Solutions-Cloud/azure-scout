@@ -7,8 +7,8 @@
     coverage are replaced with inert doubles.
 
     What this defends:
-      - accepting every default produces a run that includes network diagrams (the menu used to
-        add -SkipDiagram unless the operator ticked a box that was off by default);
+      - accepting every default produces a run with no Draw.io diagram (#120): diagrams are
+        opt-in, and ticking the box adds -IncludeDiagram;
       - the menu offers no item that does nothing (the 'Quota usage' box changed nothing);
       - an inventory-only run can set the report cover identity, because it renders the React
         report too;
@@ -48,7 +48,8 @@ Describe 'Guided menu — inventory run accepting every default' {
         @($script:Result.Answers.Category) | Should -Be @('All')
     }
 
-    It 'includes network diagrams by default' {
+    It 'leaves network diagrams out by default' {
+        $script:Result.Answers.ContainsKey('IncludeDiagram') | Should -BeFalse
         $script:Result.Answers.ContainsKey('SkipDiagram') | Should -BeFalse
     }
 
@@ -68,14 +69,14 @@ Describe 'Guided menu — inventory run accepting every default' {
         $command = Format-AZSCWizardCommand -Answers $script:Result.Answers
         $command | Should -Match '^Invoke-AzureScout '
         $command | Should -Match '-OutputFormat React'
-        $command | Should -Not -Match 'SkipDiagram|QuotaUsage'
+        $command | Should -Not -Match 'Diagram|QuotaUsage'
     }
 }
 
 Describe 'Guided menu — choices change the run' {
     BeforeEach { Mock Write-Host { } }
 
-    It 'adds -SkipDiagram only when the operator unticks network diagrams' {
+    It 'adds -IncludeDiagram only when the operator ticks network diagrams' {
         # Extras checklist is the second checklist of an inventory run; item 4 is diagrams.
         $script:ChecklistCalls = 0
         Mock Read-Host {
@@ -86,7 +87,8 @@ Describe 'Guided menu — choices change the run' {
             ''
         }
         $result = Start-AZSCWizard
-        $result.Answers.SkipDiagram | Should -BeTrue
+        $result.Answers.IncludeDiagram | Should -BeTrue
+        $result.Answers.ContainsKey('SkipDiagram') | Should -BeFalse
     }
 
     It 'lets an inventory-only run set the report cover identity' {
@@ -152,6 +154,15 @@ Describe 'Guided menu — source contracts' {
     It 'does not offer the Quota usage checkbox' {
         $script:WizardSource | Should -Match "'Include resource tags in reports', 'Security Center findings', 'Cost data', 'Network diagrams'"
         $script:WizardSource | Should -Not -Match "'Cost data', 'Quota usage'"
+    }
+
+    It 'makes the Draw.io diagram opt-in on the command line too (#120)' {
+        $entry = Get-Content -Raw (Join-Path $script:Root 'src/Invoke-AzureScout.ps1')
+        $entry | Should -Match '\[switch\]\$IncludeDiagram'
+        $entry | Should -Match '\$SkipDiagram = \[switch\]\(\$SkipDiagram\.IsPresent -or -not \$IncludeDiagram\.IsPresent\)'
+        $entry | Should -Match '\$IncludeDiagram = \[switch\]\(\$IncludeDiagram\.IsPresent -or \$DiagramFullEnvironment\.IsPresent\)'
+        # Resolved after the wizard rebinds its answers, so a ticked box is honoured.
+        $entry.IndexOf('$SkipDiagram = [switch](') | Should -BeGreaterThan $entry.IndexOf('$wizard = Start-AZSCWizard')
     }
 
     It 'looks for prior runs in the default report directory' {

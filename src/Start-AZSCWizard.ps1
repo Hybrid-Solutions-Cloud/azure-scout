@@ -240,11 +240,12 @@ function Start-AZSCWizard {
         # -QuotaUsage is read nowhere in the pipeline: VM quota is gathered on every run as part
         # of VM details, so the checkbox did nothing whether ticked or not (AB#7104). A menu item
         # that does nothing is removed rather than explained.
-        # Network diagrams are on by default: they are a headline deliverable, and leaving the
-        # box unticked silently added -SkipDiagram to every run that accepted the defaults.
+        # #120 -- network diagrams are opt-in. A normal run produces the React report, the JSON
+        # exports and the retained raw data; the Draw.io file is built only when this box is
+        # ticked, which adds -IncludeDiagram.
         $extras = Read-AZSCWizardChecklist -Title 'Optional report and enrichment features' -Items @(
             'Include resource tags in reports', 'Security Center findings', 'Cost data', 'Network diagrams'
-        ) -DefaultSelected @('Include resource tags in reports', 'Network diagrams')
+        ) -DefaultSelected @('Include resource tags in reports')
         if ($null -eq $extras) { return $null }
         if ($extras -contains 'Include resource tags in reports') { $answers.IncludeTags = [switch]$true }
         if ($extras -contains 'Security Center findings')  { $answers.SecurityCenter = [switch]$true }
@@ -274,7 +275,7 @@ function Start-AZSCWizard {
                 $answers.IncludeCosts = [switch]$true
             }
         }
-        if ($extras -notcontains 'Network diagrams')       { $answers.SkipDiagram = [switch]$true }
+        if ($extras -contains 'Network diagrams')          { $answers.IncludeDiagram = [switch]$true }
     }
 
     if ($wantsAssessment) {

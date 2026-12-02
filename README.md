@@ -46,7 +46,7 @@ need a consolidated view of their Azure environment.
 - Scoped execution (ARM-only, Entra-only, or both)
 - Streamlined authentication
 - Permission checker — names every collector a missing permission will leave empty
-- Network diagrams
+- Network diagrams (opt-in with `-IncludeDiagram`)
 - Run isolation — a rescan never overwrites the previous run's data
 - Detailed file logging by default — collector/rule status, row/evidence counts, and phase timings
   are written without adding debug noise to the console
