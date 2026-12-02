@@ -1,5 +1,34 @@
 # Handoff
 
+## Session 2026-12-01 (evening) — 3.18.26 released; the 89-subscription 3.18.25 run
+
+**3.18.26** (PR #118, merge `7a8b5a95`, tag `v3.18.26`, Gallery-verified: 627 files, 0 hash differences). Fixes from
+the operator's 3.18.25 run (89 subscriptions, 457,241 rows; processing finished 10:48, then silent, no reports):
+- `collect.json` no longer re-serializes `_reportInventory` (the whole processed inventory); it records
+  `_reportInventoryCache` (the ReportCache folder) and `-FromCollect` rebuilds it (`Invoke-ScoutAssessmentCore.ps1`).
+  This write was the stall that kept the run from its reports.
+- Compute/VirtualMachine: a VM with null `properties` indexed `$null.PSObject.Properties[...]` -> whole sheet lost.
+- Security/DefenderAlerts: generic `Dictionary.Contains` is explicit-interface; helpers cast to `IDictionary`.
+- Arc operational data reads the type index (was 28 min); a failing declarative row logs collector/resource/line.
+- Draw.io subscription/organization/network jobs are `Start-ThreadJob` (were `Start-Job`, serializing the inventory
+  into child processes -> empty "Remote transport error").
+- ARM child reads: 429 gets 10 attempts (Storage throttles per 5-min window; 34-39 lists lost); TCP connect
+  failures retried. Bare 404 on a resource's own GET = NotAssessed. Recovered ARG payload-too-large logs at INFO.
+- Local full suite: 6,030 passed; 58 failures are the Word/PPTX/Excel/Power BI exporter tests that need .NET
+  pieces this machine lacks -- CI test-and-lint passed in full.
+
+**Gap analysis vs the customer's earlier network export** (teton-sa `Reference/Azure-Scout-Compared-With-Earlier-Sources.md`;
+no customer data in this repo). Causes: 3 subscriptions invisible to the run identity; VM/Defender crashes (fixed);
+collected-but-no-collector for local network gateways, Route Servers (virtualhubs without virtualWan), DNS resolver
+endpoints/forwarding rules/ruleset links/zone links, App Gateway listeners/rules/pools; collector bugs
+`AzureFirewall.psd1:83` (`-eq` against an array -> `-in`) and `vNETPeering.psd1` ID = `$1.id` (should be `$4.id`);
+MG-scope policy assignments never queried (`Get-ScoutGovernanceDataset.ps1` ~222); 403s on NIC effective
+routes/NSGs and Sentinel ingestion. Many count differences are real change between Oct 23 and Dec 1.
+
+**Next:** open an issue and fix the gap list above (new collectors + the two bugs + tenant-scope policy query +
+preflight for invisible subscriptions and the effective-route/Log Analytics permissions). Rerun the tenant on 3.18.26.
+
+
 ## Session 2026-12-01 (later) — 3.18.25 released; the 3.18.21 baseline run
 
 **3.18.25** (PR #115, `b4a4ab1b`, Gallery-verified, 627 files): 21 collectors that did
