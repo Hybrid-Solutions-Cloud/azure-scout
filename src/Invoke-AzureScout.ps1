@@ -234,8 +234,17 @@ $ErrorActionPreference = 'Stop'
 .PARAMETER DeviceLogin
     Use this parameter to enable device login.
 
+.PARAMETER IncludeDiagram
+    Builds the Draw.io network topology diagram (<ReportName>_Diagram_<timestamp>.drawio). Off by
+    default: a run produces the React report, the JSON exports and the retained raw data, and no
+    diagram unless this switch (or -DiagramFullEnvironment) is passed.
+
+.PARAMETER SkipDiagram
+    Kept so existing automation still binds. Diagrams are already off unless -IncludeDiagram is
+    passed; when both are passed, -SkipDiagram wins.
+
 .PARAMETER DiagramFullEnvironment
-    Use this parameter to include the full environment in the diagram. By default the Network Topology Diagram will only include VNETs that are peered with other VNETs, this parameter will force the diagram to include all VNETs.
+    Use this parameter to include the full environment in the diagram. By default the Network Topology Diagram will only include VNETs that are peered with other VNETs, this parameter will force the diagram to include all VNETs. Implies -IncludeDiagram.
 
 .PARAMETER ReportName
     Specifies the name of the report. Default is 'AzureScout'.
@@ -382,6 +391,7 @@ Function Invoke-AzureScout {
         [switch]$IncludeCosts,
         [switch]$QuotaUsage,
         [switch]$SkipDiagram,
+        [switch]$IncludeDiagram,
         [switch]$Automation,
         [Alias("Low","Light")]
         [switch]$Lite,
@@ -692,6 +702,13 @@ Function Invoke-AzureScout {
             -RequestedTenantId $requestedTenantIds -AllAccessibleTenants:$AllAccessibleTenants
     }
     $TenantID = if ($requestedTenantIds.Count -eq 1) { [string]$requestedTenantIds[0] } else { $null }
+
+    # #120 -- the Draw.io diagram is opt-in. It used to run unless -SkipDiagram was passed, and
+    # cost 17 minutes of an 89-subscription run for a file a normal run does not need. Resolved
+    # after the wizard (which sets -IncludeDiagram when its box is ticked) and before any code
+    # reads $SkipDiagram; -SkipDiagram stays bindable and wins over -IncludeDiagram.
+    $IncludeDiagram = [switch]($IncludeDiagram.IsPresent -or $DiagramFullEnvironment.IsPresent)
+    $SkipDiagram = [switch]($SkipDiagram.IsPresent -or -not $IncludeDiagram.IsPresent)
 
     # One global output contract for inventory, assessment, and combined runs. Legacy names stay
     # in the ValidateSet so existing automation still binds, but they are held rather than run.
@@ -1191,7 +1208,7 @@ Function Invoke-AzureScout {
             if ($SkipPolicy) { 'SkipPolicy' }
             if ($SkipAdvisory) { 'SkipAdvisory' }
             if ($SkipVMDetails) { 'SkipVMDetails' }
-            if ($SkipDiagram) { 'SkipDiagram' }
+            if (-not $SkipDiagram) { 'IncludeDiagram' }
             if ($SecurityCenter) { 'SecurityCenter' }
             if ($IncludeCosts) { 'IncludeCosts' }
             if ($IncludeTags) { 'IncludeTags' }
