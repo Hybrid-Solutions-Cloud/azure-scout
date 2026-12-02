@@ -362,6 +362,7 @@ function ConvertFrom-ScoutInventory {
     # de-duplication would double-count every affected resource.
     $seenIds = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     $rows = [System.Collections.Generic.List[object]]::new()
+    $rowTypeKeys = [System.Collections.Generic.List[string]]::new()
     foreach ($resource in @($Resources)) {
         if ($null -eq $resource) { continue }
         # AB#9300, 3.18.19. A discovery twin mirrors an AZSC/ARMChild row under its real ARM type so
@@ -380,20 +381,28 @@ function ConvertFrom-ScoutInventory {
         $dedupKey = if ($rowTypeForDedup -like 'AZSC/*') { $rowTypeForDedup + '|' + $id } else { $id }
         if ($id -and -not $seenIds.Add($dedupKey)) { continue }
         $rows.Add($resource)
+        $rowTypeKeys.Add($rowTypeForDedup.ToLowerInvariant())
     }
 
     # Shape hundreds of typed datasets from one inventory pass without re-scanning the complete
     # estate for every type. On the audited 50k-row run the old Select-ByType implementation
     # repeated a PowerShell property walk millions of times before it reached the failing row.
+    # #122 -- the type read in the de-duplication loop above is the only one: each kept row's
+    # lower-cased type sits at the same index in $rowTypeKeys, and every type maps to the
+    # ascending positions of its rows. The multi-type selectors below used to re-read every row's
+    # type through Get-ScoutProp (about 20 passes over ~280k rows: 11 minutes on an
+    # 89-subscription tenant); they now merge these position lists instead.
     $rowsByType = @{}
-    foreach ($row in $rows) {
-        $rowType = [string](Get-ScoutProp $row 'type')
-        if ([string]::IsNullOrWhiteSpace($rowType)) { continue }
-        $typeKey = $rowType.ToLowerInvariant()
+    $rowIndexesByType = @{}
+    for ($rowIndex = 0; $rowIndex -lt $rows.Count; $rowIndex++) {
+        $typeKey = $rowTypeKeys[$rowIndex]
+        if ([string]::IsNullOrWhiteSpace($typeKey)) { continue }
         if (-not $rowsByType.ContainsKey($typeKey)) {
             $rowsByType[$typeKey] = [System.Collections.Generic.List[object]]::new()
+            $rowIndexesByType[$typeKey] = [System.Collections.Generic.List[int]]::new()
         }
-        $rowsByType[$typeKey].Add($row)
+        $rowsByType[$typeKey].Add($rows[$rowIndex])
+        $rowIndexesByType[$typeKey].Add($rowIndex)
     }
 
     $containers = @(@($ResourceContainers) | Where-Object { $null -ne $_ })
@@ -405,13 +414,22 @@ function ConvertFrom-ScoutInventory {
         return $rowsByType[$key]
     }
 
+    function Select-ByTypeKey {
+        # Rows whose lower-cased type is one of $TypeKeys, in global ARG row order.
+        param([string[]] $TypeKeys)
+        $positions = [System.Collections.Generic.List[int]]::new()
+        foreach ($typeKey in @($TypeKeys | Select-Object -Unique)) {
+            if ($rowIndexesByType.ContainsKey($typeKey)) { $positions.AddRange($rowIndexesByType[$typeKey]) }
+        }
+        $positions.Sort()
+        foreach ($position in $positions) { $rows[$position] }
+    }
+
     function Select-ByAnyType {
         param([string[]] $Types)
         # Multi-type KQL projections preserve global ARG row order. Keep that contract for the
         # handful of multi-type datasets; the high-volume single-type paths use the O(1) index.
-        $selectedTypes = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-        foreach ($type in $Types) { [void]$selectedTypes.Add($type) }
-        return $rows | Where-Object { $selectedTypes.Contains([string](Get-ScoutProp $_ 'type')) }
+        Select-ByTypeKey -TypeKeys @(foreach ($type in $Types) { if ($null -ne $type) { $type.ToLowerInvariant() } })
     }
 
     $result = @{}
@@ -3005,7 +3023,7 @@ function ConvertFrom-ScoutInventory {
         'microsoft.migrate/migrateprojects', 'microsoft.migrate/projects', 'microsoft.migrate/assessmentprojects'
     )
     $result['migrateProjects'] = @(
-        $rows | Where-Object { $migrationTypes -contains ([string] (Get-ScoutProp $_ 'type')).ToLowerInvariant() } | ForEach-Object {
+        Select-ByTypeKey -TypeKeys $migrationTypes | ForEach-Object {
             [pscustomobject]@{
                 id                  = [string] (Get-ScoutProp $_ 'id')
                 name                = [string] (Get-ScoutProp $_ 'name')
@@ -3024,7 +3042,7 @@ function ConvertFrom-ScoutInventory {
         'microsoft.databox/jobs', 'microsoft.databoxedge/databoxedgedevices'
     )
     $result['migrationServices'] = @(
-        $rows | Where-Object { $migrationServiceTypes -contains ([string] (Get-ScoutProp $_ 'type')).ToLowerInvariant() } | ForEach-Object {
+        Select-ByTypeKey -TypeKeys $migrationServiceTypes | ForEach-Object {
             [pscustomobject]@{
                 id                = [string] (Get-ScoutProp $_ 'id')
                 name              = [string] (Get-ScoutProp $_ 'name')
@@ -3038,7 +3056,7 @@ function ConvertFrom-ScoutInventory {
     )
 
     $result['discoverySites'] = @(
-        $rows | Where-Object { ([string] (Get-ScoutProp $_ 'type')).ToLowerInvariant().StartsWith('microsoft.offazure/') } | ForEach-Object {
+        Select-ByTypeKey -TypeKeys @($rowIndexesByType.Keys | Where-Object { $_.StartsWith('microsoft.offazure/') }) | ForEach-Object {
             [pscustomobject]@{
                 id                = [string] (Get-ScoutProp $_ 'id')
                 name              = [string] (Get-ScoutProp $_ 'name')
@@ -3843,10 +3861,7 @@ function ConvertFrom-ScoutInventory {
     )
 
     $result['devCenters'] = @(
-        $rows | Where-Object {
-            $t = [string] (Get-ScoutProp $_ 'type')
-            $t -ieq 'microsoft.devcenter/devcenters' -or $t -ieq 'microsoft.devcenter/projects'
-        } | ForEach-Object {
+        Select-ByAnyType @('microsoft.devcenter/devcenters', 'microsoft.devcenter/projects') | ForEach-Object {
             [pscustomobject]@{
                 name           = [string] (Get-ScoutProp $_ 'name')
                 resourceGroup  = [string] (Get-ScoutProp $_ 'resourceGroup')
@@ -3893,12 +3908,11 @@ function ConvertFrom-ScoutInventory {
     # DefenderAssessments/DefenderSecureScore/DefenderPricing are NOT shaped here -- see
     # Invoke-Collect.ps1's query-pack comment for why.
     $result['wafPolicies'] = @(
-        $rows | Where-Object {
-            $t = [string] (Get-ScoutProp $_ 'type')
-            $t -ieq 'microsoft.network/applicationgatewaywebapplicationfirewallpolicies' -or
-            $t -ieq 'microsoft.network/frontdoorwebapplicationfirewallpolicies' -or
-            $t -ieq 'microsoft.cdn/cdnwebapplicationfirewallpolicies'
-        } | ForEach-Object {
+        Select-ByAnyType @(
+            'microsoft.network/applicationgatewaywebapplicationfirewallpolicies',
+            'microsoft.network/frontdoorwebapplicationfirewallpolicies',
+            'microsoft.cdn/cdnwebapplicationfirewallpolicies'
+        ) | ForEach-Object {
             $enabledStateRaw = Get-ScoutProp $_ 'properties.policySettings.enabledState'
             $stateRaw = Get-ScoutProp $_ 'properties.policySettings.state'
             $enabledState = if (-not [string]::IsNullOrEmpty([string] $enabledStateRaw)) { [string] $enabledStateRaw } else { [string] $stateRaw }

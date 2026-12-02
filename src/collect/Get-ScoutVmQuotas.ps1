@@ -59,16 +59,30 @@ function Get-ScoutVmQuotas {
     $originalContext = Get-AzContext -ErrorAction SilentlyContinue
     $vmTypes = @('microsoft.compute/virtualmachines', 'microsoft.compute/virtualmachinescalesets')
 
+    # #122 -- one pass over the resources, grouped by subscription. Filtering every resource once
+    # per subscription was 89 passes over ~250k rows on a large tenant: about 7 minutes for a
+    # single quota row. The per-subscription grouping below runs only over that subscription's
+    # VM/VMSS rows, so the locations and their order are unchanged.
+    $vmRowsBySubscription = [System.Collections.Generic.Dictionary[string, System.Collections.Generic.List[object]]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($row in @($Resources)) {
+        if ($null -eq $row) { continue }
+        $typeProperty = $row.PSObject.Properties['type']
+        if ($null -eq $typeProperty -or ([string] $typeProperty.Value).ToLowerInvariant() -notin $vmTypes) { continue }
+        $subscriptionProperty = $row.PSObject.Properties['subscriptionId']
+        if ($null -eq $subscriptionProperty -or $null -eq $subscriptionProperty.Value) { continue }
+        $subscriptionKey = [string] $subscriptionProperty.Value
+        if (-not $vmRowsBySubscription.ContainsKey($subscriptionKey)) {
+            $vmRowsBySubscription[$subscriptionKey] = [System.Collections.Generic.List[object]]::new()
+        }
+        $vmRowsBySubscription[$subscriptionKey].Add($row)
+    }
+
     $quotas = try {
         foreach ($sub in $Subscriptions) {
+            $subscriptionVmRows = $null
+            if ($null -eq $sub.id -or -not $vmRowsBySubscription.TryGetValue([string] $sub.id, [ref] $subscriptionVmRows)) { continue }
             $locations = @(
-                @($Resources) | Where-Object {
-                    $null -ne $_ -and
-                    $_.PSObject.Properties.Name -contains 'subscriptionId' -and
-                    $_.PSObject.Properties.Name -contains 'type' -and
-                    $_.subscriptionId -eq $sub.id -and
-                    ([string] $_.type).ToLowerInvariant() -in $vmTypes
-                } | Group-Object -Property location | ForEach-Object { $_.Name } | Where-Object { $_ }
+                $subscriptionVmRows | Group-Object -Property location | ForEach-Object { $_.Name } | Where-Object { $_ }
             )
             if ($locations.Count -eq 0) { continue }
 

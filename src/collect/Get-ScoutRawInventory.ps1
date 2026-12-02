@@ -15,13 +15,19 @@ if (-not (Get-Command Invoke-ScoutDiagnosticOperation -ErrorAction SilentlyConti
     are kept, as is everything in a subscription the sweep returned no rows for (the sweep may
     have failed there). Ids compare case-insensitively.
 #>
-function Remove-ScoutStaleSecurityAssessment {
+function New-ScoutResourceIdIndex {
+    <#
+    .SYNOPSIS
+        The resource ids and swept subscriptions of a Resource Graph sweep, built once (#122).
+
+    .DESCRIPTION
+        Remove-ScoutStaleSecurityAssessment runs once per subscription. Building this index inside
+        it re-read every row of the sweep each time: on an 89-subscription tenant that was 89
+        passes over ~219k rows, about 22 minutes with no network call. Build it once, pass it in.
+    #>
     [CmdletBinding()]
-    [OutputType([object[]])]
-    param(
-        [Parameter(Mandatory)][AllowEmptyCollection()][object[]] $Assessments,
-        [Parameter(Mandatory)][AllowEmptyCollection()][object[]] $Resources
-    )
+    [OutputType([pscustomobject])]
+    param([Parameter(Mandatory)][AllowEmptyCollection()][object[]] $Resources)
 
     $resourceIds = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
     $sweptSubscriptions = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
@@ -32,6 +38,24 @@ function Remove-ScoutStaleSecurityAssessment {
         $null = $resourceIds.Add([string]$idProperty.Value)
         if ([string]$idProperty.Value -match '(?i)^/subscriptions/([^/]+)/') { $null = $sweptSubscriptions.Add($Matches[1]) }
     }
+    return [pscustomobject]@{ ResourceIds = $resourceIds; SweptSubscriptions = $sweptSubscriptions }
+}
+
+function Remove-ScoutStaleSecurityAssessment {
+    [CmdletBinding(DefaultParameterSetName = 'Resources')]
+    [OutputType([object[]])]
+    param(
+        [Parameter(Mandatory)][AllowEmptyCollection()][object[]] $Assessments,
+        [Parameter(Mandatory, ParameterSetName = 'Resources')][AllowEmptyCollection()][object[]] $Resources,
+        # From New-ScoutResourceIdIndex: pass this when calling once per subscription (#122).
+        [Parameter(Mandatory, ParameterSetName = 'Index')][pscustomobject] $ResourceIndex
+    )
+
+    if ($PSCmdlet.ParameterSetName -eq 'Resources') {
+        $ResourceIndex = New-ScoutResourceIdIndex -Resources $Resources
+    }
+    $resourceIds = $ResourceIndex.ResourceIds
+    $sweptSubscriptions = $ResourceIndex.SweptSubscriptions
 
     $kept = [System.Collections.Generic.List[object]]::new()
     $dropped = 0
@@ -1399,13 +1423,14 @@ function Get-ScoutRawInventory {
                 $sweepArguments['PrefetchAssessments'] = $true
             }
             $pruneStaleAssessments = $CollectResourceTable -and $resolvedResourceTypes.Count -eq 0 -and [string]::IsNullOrEmpty($tagClause)
-            $sweptResources = if ($pruneStaleAssessments) { @($resources) } else { @() }
+            # #122 -- the id index is built once here, not once per subscription inside the call.
+            $sweptIndex = if ($pruneStaleAssessments) { New-ScoutResourceIdIndex -Resources @($resources) } else { $null }
             foreach ($row in @(Get-ScoutSubscriptionSecurityPolicySweep @sweepArguments)) {
                 if ($null -eq $row) { continue }
                 # The per-subscription Defender list also keeps assessments of deleted resources.
                 $assessmentsProperty = $row.properties.PSObject.Properties['DefenderAssessments']
                 if ($pruneStaleAssessments -and $null -ne $assessmentsProperty -and @($assessmentsProperty.Value).Count -gt 0) {
-                    $assessmentsProperty.Value = @(Remove-ScoutStaleSecurityAssessment -Assessments @($assessmentsProperty.Value) -Resources $sweptResources)
+                    $assessmentsProperty.Value = @(Remove-ScoutStaleSecurityAssessment -Assessments @($assessmentsProperty.Value) -ResourceIndex $sweptIndex)
                 }
                 $resources.Add($row)
                 if ($row.properties.PSObject.Properties['SourceOperations']) {

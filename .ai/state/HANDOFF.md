@@ -1,5 +1,27 @@
 # Handoff
 
+## Session 2026-12-01 (late) — 3.18.27: Draw.io opt-in, ~50 min of local loops removed
+
+Branch `perf/large-tenant-local-loops`, PR #123 (carries the release commit; #121 and #119 already merged).
+The operator's completed 89-subscription run was on **3.18.25** (not 3.18.26): it ran out of memory writing
+`collect.json` (fixed in 3.18.26), so no React report.
+
+- **#120 / PR #121 (merged `9f4e3865`):** Draw.io is opt-in. New `-IncludeDiagram`; `-DiagramFullEnvironment`
+  implies it; `-SkipDiagram` still binds and wins. Resolved in `Invoke-AzureScout.ps1` after the wizard rebinds its
+  answers. The guided menu leaves "Network diagrams" unticked (it was ticked by default since a3769a89, Nov 13).
+- **#122 / PR #123:** four local loops rewritten, output unchanged: Defender stale-assessment id index built once
+  (`New-ScoutResourceIdIndex`, ~22 min); no forced GC after each collector category (~9.5 min); `ConvertFrom-ScoutInventory`
+  reads each row's type once and multi-type selectors merge per-type position lists (11 min; 100k rows 391 s -> 156 s);
+  VM quotas grouped by subscription in one pass (~7 min). Skipping the reshaping on inventory-only runs was rejected:
+  the React report is built from it. Tests: `tests/Performance.LargeTenantLoops.Tests.ps1`.
+- **Issues filed for everything not done:** #124 (assessment rules serialize the whole collect -> likely OOM on a
+  combined run; do this first if assessments will run on large tenants), #125-#130 (merge from memory, provider GETs,
+  ARM child read tuning, completeness x3, two per-row-scan collectors, log size), #131-#135 (firewall `-in`, peering
+  id, missing network collectors, MG-scope policy assignments, preflight for invisible subscriptions/permissions).
+- Docs: CHANGELOG/RELEASES/docs changelog/roadmap/psd1 at 3.18.27; roadmap has a "Next — open work" table; RELEASES.md
+  names GitHub Issues as the source of truth. Audit: every tag 3.17.0-3.18.26 is in all four docs and GitHub releases.
+- **Next:** after #123 merges: tag v3.18.27, GitHub release, Gallery publish + hash verify. Operator reruns on 3.18.27.
+
 ## Session 2026-12-01 (evening) — 3.18.26 released; the 89-subscription 3.18.25 run
 
 **3.18.26** (PR #118, merge `7a8b5a95`, tag `v3.18.26`, Gallery-verified: 627 files, 0 hash differences). Fixes from

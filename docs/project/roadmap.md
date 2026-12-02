@@ -41,11 +41,34 @@ All collector definitions, source retirement, strict runtime contracts, and repo
 complete. The remaining release steps are package validation, broad test-suite completion, tag, and
 publication. Historical v2 entries below are retained as release history rather than current status.
 
-## Current Release — v3.18.26 — Large-tenant runs reach their reports, Defender alerts keep their sheet, Arc operational data without full scans, a failing collector row names itself
+## Current Release — v3.18.27 — Draw.io is opt-in, and large-tenant runs drop about 50 minutes of local loops
+
+Draw.io is opt-in, and large-tenant runs drop about 50 minutes of local loops. A run now builds the Draw.io network diagram only with -IncludeDiagram (or -DiagramFullEnvironment); the guided menu leaves it unticked and -SkipDiagram still binds (17 minutes on an 89-subscription tenant). Four steps that made no Azure call are rewritten with the same output: the Defender stale-assessment clean-up builds its resource-id index once instead of once per subscription (~22 min), processing no longer forces a garbage collection and sleeps after each collector category (~9.5 min), inventory reshaping reads each row's type once instead of on ~20 full passes (11 min; 391 s to 156 s on 100,000 rows), and the VM quota lookup groups resources by subscription in one pass (~7 min). See [#120](https://github.com/Hybrid-Solutions-Cloud/azure-scout/issues/120) and [#122](https://github.com/Hybrid-Solutions-Cloud/azure-scout/issues/122).
+
+## Next — open work
+
+Tracked as GitHub Issues. Measured on the same 89-subscription inventory run (3.18.25, ~457k processed rows).
+
+| Area | Issue |
+|---|---|
+| Assessment rules turn the whole collect (with the processed inventory) into JSON in memory — a combined run on a very large tenant can run out of memory | [#124](https://github.com/Hybrid-Solutions-Cloud/azure-scout/issues/124) |
+| Report-inventory merge re-reads the cache from disk while the in-memory copy is alive | [#125](https://github.com/Hybrid-Solutions-Cloud/azure-scout/issues/125) |
+| Per-resource provider GETs re-read what Resource Graph returned (~12-15 min) | [#126](https://github.com/Hybrid-Solutions-Cloud/azure-scout/issues/126) |
+| ARM child reads (44 min): log retries and waits, then interleave and widen | [#127](https://github.com/Hybrid-Solutions-Cloud/azure-scout/issues/127) |
+| Resource completeness pass runs three times | [#128](https://github.com/Hybrid-Solutions-Cloud/azure-scout/issues/128) |
+| VM operational data and private endpoint collectors scan whole datasets per row | [#129](https://github.com/Hybrid-Solutions-Cloud/azure-scout/issues/129) |
+| Run log size (Az debug dumps, per-request lines) | [#130](https://github.com/Hybrid-Solutions-Cloud/azure-scout/issues/130) |
+| Firewall rule collection groups never match (-eq against an array) | [#131](https://github.com/Hybrid-Solutions-Cloud/azure-scout/issues/131) |
+| VNet peering rows carry the VNet id | [#132](https://github.com/Hybrid-Solutions-Cloud/azure-scout/issues/132) |
+| Collected but no collector: local network gateways, Route Server, DNS resolver, Private DNS links, App Gateway children | [#133](https://github.com/Hybrid-Solutions-Cloud/azure-scout/issues/133) |
+| Management-group policy assignments never collected | [#134](https://github.com/Hybrid-Solutions-Cloud/azure-scout/issues/134) |
+| Preflight warning for subscriptions and permissions the run identity cannot see | [#135](https://github.com/Hybrid-Solutions-Cloud/azure-scout/issues/135) |
+
+## Previous Release — v3.18.26 — Large-tenant runs reach their reports, Defender alerts keep their sheet, Arc operational data without full scans, a failing collector row names itself
 
 Defender alerts keep their sheet: `Get-AZSCSafeProperty` and `Get-AZSCCollectedValue` call `IDictionary.Contains` through the interface, so a Defender alert's `ExtendedProperties` (a generic Dictionary) no longer throws. `Hybrid/ArcServerOperationalData`, which took 28 minutes on 2,383 machines, reads its extensions, Advisor recommendations and backup items from the type index instead of three full scans per machine. When a collector fails on a row, a WARN line names the resource id and the row-script line and statement. The assessment's report-inventory merge and `collect.json` write are timed and logged (#117).
 
-## Previous Release — v3.18.25 — collectors look rows up by id instead of searching everything
+## Earlier Release — v3.18.25 — collectors look rows up by id instead of searching everything
 
 Collectors look rows up by id instead of searching everything. Twenty-one collectors found a related row by testing every resource in the run once per row; on a 90-subscription tenant with 281,529 rows Compute/VirtualMachine alone took 45 minutes. They now answer each lookup from an index built once, with the same rows in the same order (every collectors golden output unchanged). The supplemental jobs after collection (diagram, Security Center, policy, Advisor, subscriptions) now log their rows and elapsed time and show on the progress line. See #110.
 

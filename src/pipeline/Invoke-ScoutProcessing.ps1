@@ -334,11 +334,12 @@ function Invoke-ScoutProcessing {
             }
         }
 
-        # Release the category's rows before the next one is collected. The old pipeline needed
-        # this because it held every category's JSON in memory at once; keeping it costs
-        # nothing and holds peak memory to a single category on a large estate.
+        # Release the category's rows before the next one is collected. #122: no forced garbage
+        # collection here. Clear-AZSCMemory (a blocking full collection plus two sleeps) cost
+        # about 30 s per category on a multi-GB heap -- 9.5 minutes over 18 categories on an
+        # 89-subscription tenant -- and freed little, because the run still holds the raw
+        # inventory. Dropping the reference is enough; the runtime collects when it needs to.
         $Bucket = $null
-        if (Get-Command -Name 'Clear-AZSCMemory' -ErrorAction SilentlyContinue) { Clear-AZSCMemory }
     }
 
     # AB#7366 -- the specialized collector cache can no longer be the completeness boundary.

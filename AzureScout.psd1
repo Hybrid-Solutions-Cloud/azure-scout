@@ -12,7 +12,7 @@
 RootModule = 'AzureScout.psm1'
 
 # Version number of this module.
-ModuleVersion = '3.18.26'
+ModuleVersion = '3.18.27'
 
 # Supported PSEditions
 CompatiblePSEditions = @('Core')
@@ -169,7 +169,7 @@ PrivateData = @{
         IconUri = 'https://raw.githubusercontent.com/Hybrid-Solutions-Cloud/azure-scout/main/docs/public/images/azurescout-icon.svg'
 
         # ReleaseNotes of this module
-        ReleaseNotes = 'v3.18.26 - Large-tenant runs reach their reports again: collect.json no longer re-serializes the processed inventory and the Draw.io jobs run as thread jobs; throttled Storage child lists wait out the five-minute window; Defender alerts no longer drop their sheet; Arc operational data is read from the type index instead of three full scans per machine; a failing collector row names itself. Get-AZSCSafeProperty and Get-AZSCCollectedValue called .Contains() on any IDictionary, and a generic Dictionary such as a Defender alert''s ExtendedProperties has no public Contains, so Security/DefenderAlerts threw and was skipped. Both now call it through the interface. When a declarative collector fails on a row, one more WARN line names the resource id and the row-script line and statement (#117).'
+        ReleaseNotes = 'v3.18.27 - Draw.io is opt-in, and large-tenant runs drop about 50 minutes of local loops. A run now builds the Draw.io network diagram only with -IncludeDiagram (or -DiagramFullEnvironment); the guided menu leaves it unticked and -SkipDiagram still binds (17 minutes on an 89-subscription tenant). Four steps that made no Azure call are rewritten with the same output: the Defender stale-assessment clean-up builds its resource-id index once instead of once per subscription (~22 min), processing no longer forces a garbage collection and sleeps after each collector category (~9.5 min), inventory reshaping reads each row''s type once instead of on ~20 full passes (11 min; 391 s to 156 s on 100,000 rows), and the VM quota lookup groups resources by subscription in one pass (~7 min).'
 
         # Prerelease string of this module
         # Prerelease = ''
