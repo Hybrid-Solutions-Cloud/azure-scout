@@ -169,7 +169,7 @@ See [Report tiers](../assessment/configuration.md#report-tiers) and
 | `assessment-report/evidence.json` | JSON | Resources-only canonical Collect data, including collection provenance and already-collected Entra rows, with no scores, rules, or findings; selected with `JsonEvidence` |
 | `assessment-report/collect.json` | JSON | Internal canonical Collect snapshot used to render the React/evidence outputs without another Azure or Graph query |
 | `assessment-report/findings.json` | JSON | Internal scored-findings envelope; neutral and empty for inventory-only runs |
-| `AzureScout_Diagram_<timestamp>.drawio` | Draw.io | Network topology diagram (skip with `-SkipDiagram`) |
+| `AzureScout_Diagram_<timestamp>.drawio` | Draw.io | Network topology diagram (only with `-IncludeDiagram`) |
 | `scout-run.log` | Log | The run's one log — DEBUG/VERBOSE extraction and processing subphases, collector/rule/renderer status, row/evidence counts, timings, warnings, console output (`[CONSOLE]`), diagram messages (`[DIAGRAM]`), and full error detail on failure. Written by default without adding console noise. See [Troubleshooting](./troubleshooting.md#run-logs) |
 | `raw-inventory.json` | JSON | **Everything collected**, before any manifest decided what to display (see below) |
 | `ReportCache/Discovery.json` | JSON | One record per discovered resource, with its category, ARG/provider configuration, exposure evidence, generic ARM relationships, and detail status. Secret-valued fields are retained as present but their values are replaced with `[REDACTED]`. |

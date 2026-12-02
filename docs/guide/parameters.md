@@ -42,7 +42,7 @@ See [Authentication](./authentication.md) for detailed examples of each method.
 | `-SkipPolicy` | Skip Azure Policy compliance collection |
 | `-SkipAdvisory` | Skip Azure Advisor recommendation collection |
 | `-SkipVMDetails` | Skip extra VM detail collection (extensions, boot diagnostics status) |
-| `-SkipDiagram` | Skip network diagram generation |
+| `-SkipDiagram` | Kept for existing automation; diagrams are already off unless `-IncludeDiagram` is passed, and `-SkipDiagram` wins if both are |
 | `-SkipPermissionCheck` | Skip the pre-flight permission validation |
 | `-PermissionAudit` | Standalone permission audit — connects, checks ARM/RBAC (and Graph, with `-IncludeEntraPermissions`) then exits without collecting. Aliases: `-AuditPermissions`, `-CheckPermissions`. Prints an overall readiness verdict plus a per-collector impact table naming every collector a missing permission will leave empty and which permission fixes it — the verdict word alone used to be the only answer, which could read READY over worksheets that were about to come back empty |
 | `-IncludeEntraPermissions` | With `-PermissionAudit`, also audit Microsoft Graph / Entra ID access. Alias: `-EntraAudit` |
@@ -77,7 +77,8 @@ See [Authentication](./authentication.md) for detailed examples of each method.
 
 | Parameter | Description |
 |-----------|-------------|
-| `-DiagramFullEnvironment` | Include all network components in the draw.io topology diagram |
+| `-IncludeDiagram` | Build the draw.io network topology diagram. Off by default |
+| `-DiagramFullEnvironment` | Include all network components in the draw.io topology diagram. Implies `-IncludeDiagram` |
 
 ### Other
 
